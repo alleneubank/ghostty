@@ -10,14 +10,16 @@ description: >-
 
 # Snapshot Debug
 
-Diagnostic toolkit for Ghostty's binary scrollback persistence feature.
-Covers the full save/load/cleanup lifecycle and known failure modes.
+Diagnostic toolkit for Ghostty's persisted scrollback feature (session-directory
+store + upstream GHOSTSNP codec). Covers save/load/cleanup and failure modes.
+
+Authoritative contract: `src/termio/SPEC.md`.
 
 ## Quick Commands
 
-### Snapshot inventory
+### Session inventory
 
-Decode all GSNP manifest headers and display session metadata:
+Decode GSSM session manifests and list session files:
 
 ```bash
 uv run .claude/skills/snapshot-debug/scripts/snapshot_inventory.py
@@ -29,220 +31,113 @@ Save inventory for pre/post restart comparison:
 uv run .claude/skills/snapshot-debug/scripts/snapshot_inventory.py --save /tmp/snap-before.json
 ```
 
-JSON output for programmatic use:
+JSON output:
 
 ```bash
 uv run .claude/skills/snapshot-debug/scripts/snapshot_inventory.py --json
 ```
 
-### Restore logs
+### Restore / persist logs
 
-Check macOS unified logs for scrollback restore activity. Write the
-predicate via a temp script to avoid shell quoting issues with the Bash
-tool:
+Debug builds use bundle ID `com.mitchellh.ghostty.debug`. Prefer streaming:
 
 ```bash
-cat > /tmp/gl.sh << 'SCRIPT'
-#!/bin/bash
-log show --last "${1:-5m}" --info \
-  --predicate 'subsystem == "com.mitchellh.ghostty"' \
-  --style compact
-SCRIPT
-chmod +x /tmp/gl.sh
+# Debug app (build-local.sh --debug)
+log stream --level debug --style compact \
+  --predicate 'subsystem CONTAINS "ghostty" OR processImagePath CONTAINS "Ghostty"'
 
-# Then filter for restore-related messages:
-/tmp/gl.sh 10m 2>&1 | grep -i 'scrollback\|persist\|restore\|cleanup\|manifest'
+# Or filter after the fact:
+log show --last 10m --info --debug --style compact \
+  --predicate 'subsystem CONTAINS "ghostty"' \
+  | rg -i 'scrollback|persist|restore|cleanup|manifest|ready\.gsnp|GHOSTSNP'
 ```
 
-The `log show` predicate requires specific quoting that the Bash tool
-mangles. Always use the script wrapper above.
+Release/production subsystem is typically `com.mitchellh.ghostty`.
 
-### Log levels in release builds
+### Log levels
 
 | Level | Visibility | Examples |
 |-------|-----------|----------|
-| info  | Release + Debug | `persisted scrollback restore loaded`, `restore disabled`, `restore unavailable` |
-| warn  | Release + Debug | `persisted scrollback restore skipped path=... err=...`, hydration failures |
-| debug | Debug only | `persisted scrollback save enabled/disabled`, PersistedState.init details |
+| info  | Release + Debug | `persisted scrollback restore loaded`, restore disabled/unavailable |
+| warn  | Release + Debug | `persisted scrollback restore skipped path=... err=...` |
+| debug | Debug only | `persisted scrollback save enabled`, schedule/flush details |
 
-## QA Workflow: Pre/Post Restart Comparison
+## QA Workflow: Pre/Post Restart
 
-### Before restart
+1. Before quit: inventory → `/tmp/snap-before.json`
+2. Quit Ghostty (final flush runs on terminate)
+3. Relaunch, open restored windows
+4. Inventory again; logs should show `restore loaded` per surface UUID
+5. Compare UUID sets if restores fail (`FileNotFound` often means new surface UUIDs)
 
-```bash
-uv run .claude/skills/snapshot-debug/scripts/snapshot_inventory.py --save /tmp/snap-before.json
+## Architecture (present)
+
+### On-disk store (product, store version 1)
+
+```text
+$XDG_STATE_HOME/ghostty/session/{surface_uuid}/
+  manifest          # GSSM v1: generation, cols, rows, history page counts, timestamp
+  ready.gsnp        # GHOSTSNP prefix through READY (atomic rewrite)
+  history.primary   # PAGE records, oldest→newest (append or full replace)
+  history.alt       # optional PAGE log for alternate history
 ```
 
-Note the UUID count and key sessions (by pwd/title).
+- `manifest` magic `GSSM`, store version `1`, fixed 34-byte layout (see inventory script).
+- `ready.gsnp` and PAGE records use `src/terminal/snapshot/` GHOSTSNP codecs.
+- Fail-closed: wrong magic/version or GHOSTSNP decode errors ⇒ ignore the dir.
 
-### After restart
+### Write policy
 
-```bash
-# Check what's on disk now
-uv run .claude/skills/snapshot-debug/scripts/snapshot_inventory.py
+| Trigger | Write |
+|---------|--------|
+| Steady-state | Append new complete history **pages** only |
+| Screen interval / dirty flush | Rewrite `ready.gsnp` |
+| Reflow / invalidate / over limit | Full history rewrite + ready |
+| Quit / `ghostty_app_persist_all` | Same policy under termination budget; fail closed |
 
-# Check restore logs
-/tmp/gl.sh 10m 2>&1 | grep -i 'scrollback\|persist\|restore'
-
-# Compare UUIDs
-python3 -c "
-import json
-before = {e['uuid'][:8]: e for e in json.load(open('/tmp/snap-before.json'))}
-after_raw = $(uv run .claude/skills/snapshot-debug/scripts/snapshot_inventory.py --json)
-# Or just visually compare the two inventory outputs
-"
-```
-
-What to look for:
-- **All `restore loaded`**: everything worked
-- **`restore skipped err=error.FileNotFound`**: manifest deleted before load — check UUID mismatch or cleanup race
-- **`restore skipped err=error.InvalidSnapshot`**: binary format mismatch (version or corrupt data)
-- **`restore disabled reason=...`**: config prevents restore (snapshot-limit=0)
-- **`restore unavailable reason=no-session-id`**: no session ID provided by apprt
-- **Missing UUIDs**: compare before/after — if UUIDs changed entirely, macOS state restoration gave back different surface IDs (app upgrade scenario)
-- **`error flushing persisted scrollback`**: save side failing — manifest path or directory missing
-
-## Architecture
-
-### Binary format (GSNP v1)
+### Load path
 
 ```
-Offset  Size   Field
-0       4      Magic: "GSNP"
-4       2      Version: 1 (u16 LE)
-6       2      Flags (bit 0: has_alternate)
-8       8      Reserved (zeros)
-16      8      Timestamp (i64 LE, unix seconds)
-24      2      Cols (u16 LE)
-26      2      Rows (u16 LE)
-28      4+N    Session ID (u32 length + UTF-8)
-...     4+N    PWD (u32 length + UTF-8)
-...     4+N    Title (u32 length + UTF-8)
-...     ...    Primary screen block (styles + rows + graphemes)
-...     ...    Alternate screen block (if flagged)
+Surface init (surface_uuid → session_id)
+  → maybeLoadPersistedScrollback
+  → persisted_scrollback.load (manifest + ready + history files)
+  → restore: Decoder.ready then history.decodePage (newest→oldest)
+  → feed CONTINUATION into terminal stream
+  → restored-session marker (dim local-timezone banner)
 ```
 
-Cells are serialized as `@bitCast(u64)` of the packed `Cell` struct.
-If `Cell` layout changes upstream, existing snapshots produce garbage.
-Check `src/terminal/page.zig` for `Cell = packed struct(u64)`.
+### Key files
 
-### Save flow
+| Role | Path |
+|------|------|
+| Requirements | `src/termio/SPEC.md` |
+| Capture / schedule / restore | `src/termio/Termio.zig` |
+| Store I/O + encode helpers | `src/termio/persisted_scrollback.zig` |
+| GHOSTSNP codec | `src/terminal/snapshot/` |
+| Session id + persist_all C API | `src/apprt/embedded.zig` |
+| macOS quit flush | `macos/Sources/App/macOS/AppDelegate.swift` |
 
-```
-terminal content changes
-  → markPersistedScrollbackDirtyLocked() sets dirty=true
-  → persistedScrollbackCallback (timer) or stopCallback (shutdown)
-    → capturePersistedScrollback()
-      → snapshot.write() serializes primary + alternate screens
-      → verifies non-empty via snapshot.read() roundtrip
-    → persisted_scrollback.publish()
-      → writes to manifest.tmp (mode 0o600)
-      → atomic rename to manifest path
-```
-
-Key files:
-- `src/termio/Termio.zig` — orchestration, dirty tracking, capture
-- `src/termio/persisted_scrollback.zig` — file I/O, atomic publish
-- `src/terminal/snapshot.zig` — binary serialization
-
-### Load flow
+### UUID / session id
 
 ```
-Surface.init (macOS state restoration)
-  → apprt passes surface UUID as surface_cfg.surfaceUUID
-  → embedded.zig extracts surface_uuid directly (not via env map)
-  → embedded.zig passes session_id to core Surface.init opts
-  → Surface.zig forwards opts.session_id to termio.Options
-  → Termio.init receives session_id directly
-    → maybeLoadPersistedScrollback(alloc, config, session_id)
-      → persisted_scrollback.manifestPath(alloc, session_id) derives path
-      → persisted_scrollback.load() reads file
-      → snapshot.read() deserializes binary data
-    → hydrateRestoredTerminal() populates terminal screen
-    → restoredSessionMarker() appends "[Restored ...]" label
+SurfaceView.id (UUID)
+  → surface_cfg.surfaceUUID
+  → ghostty_surface_config_s.surface_uuid
+  → Termio session_id
+  → …/session/{uuid}/
 ```
 
-Key files:
-- `src/apprt/embedded.zig` — extracts surface_uuid, passes as session_id
-- `src/Surface.zig` — forwards opts.session_id to termio Options
-- `src/termio/Termio.zig` — maybeLoadPersistedScrollback, hydration
-- `src/termio/persisted_scrollback.zig` — manifestPath, load
+UUID mismatch after app upgrade: old dirs remain until retention cleanup
+(`scrollback-persist-retention-days`, default 7).
 
-### Cleanup flow
+## Failure checklist
 
-```
-ghostty_app_new (app startup)
-  → persisted_scrollback.cleanupStaleSessions(alloc, 7 days)
-    → scans $XDG_STATE_HOME/ghostty/session/*/
-    → checks manifest mtime for each session directory
-    → deletes directories whose manifest is older than retention period
-    → active sessions stay fresh via the 300ms save timer
-```
-
-Key files:
-- `src/apprt/embedded.zig` — calls cleanupStaleSessions during app init
-- `src/termio/persisted_scrollback.zig` — cleanupStaleSessions, sessionBaseDir
-
-### UUID lifecycle
-
-```
-Surface creation:
-  SurfaceView.init() → self.id = uuid ?? UUID()  (new or restored)
-
-Encoding (app quit / state save):
-  encode(to:) → saves id.uuidString to NSCoder
-
-Decoding (app restore):
-  init(from decoder:) → reads uuidString → UUID(uuidString:)
-
-Session ID plumbing (direct, no env map):
-  Swift: surface_cfg.surfaceUUID = self.id.uuidString
-  → C config: ghostty_surface_config_s.surface_uuid
-  → embedded.zig: extracts uuid, passes as session_id to Surface.init opts
-  → Surface.zig: forwards opts.session_id to termio.Options.session_id
-  → Termio: persisted_scrollback.manifestPath(alloc, session_id)
-    → $XDG_STATE_HOME/ghostty/session/{uuid}/manifest
-```
-
-## Known Bugs
-
-### Bug 1: Env var lost via changeConditionalState (FIXED — eliminated)
-
-**Status:** Root cause eliminated by refactor. The session ID now flows
-as a direct parameter on `termio.Options`, bypassing the config env map
-entirely. The manifest path env var no longer exists.
-
-**Historical context:** `Surface.zig:init` calls `changeConditionalState`
-which rebuilds config from replay steps. Programmatic env vars were lost
-in the rebuild. This affected any theme-conditional config like
-`theme = light:X,dark:Y`. The `TERM_SESSION_ID` env var is still preserved
-via `c.env = config_original.env` in Surface.zig for child process use.
-
-### Bug 2: UUID mismatch on app upgrade (MITIGATED)
-
-**Status:** Mitigated by time-based cleanup (7-day retention). Orphaned
-manifests are no longer deleted immediately — they survive until their
-mtime exceeds the retention period.
-
-**Remaining risk:** If macOS assigns new UUIDs after an app upgrade, the
-old manifests exist on disk but the restored surfaces have different UUIDs.
-The restore will fail with `error.FileNotFound` for those sessions. The
-old manifests will be cleaned up after 7 days.
-
-**Diagnosis:**
-1. Run inventory before and after restart — UUIDs will be different
-2. Logs show `restore skipped err=error.FileNotFound` for every surface
-3. Old manifests still exist on disk (check inventory — they'll have old
-   modification times and non-matching UUIDs)
-
-**Potential further fixes:**
-- Match manifests by content (pwd + session_id) rather than only by UUID
-- Provide a manual recovery tool that remaps orphaned manifests to new UUIDs
-
-### Bug 3: Cleanup race condition (FIXED — eliminated)
-
-**Status:** Root cause eliminated by refactor. The complex Swift
-registration/settlement/fallback state machine was replaced with a simple
-time-based mtime scan in the Zig core. No coordination with restoration
-timing is needed — active sessions keep their manifests fresh via the
-300ms save timer, and stale sessions are cleaned up after 7 days.
+| Symptom | Check |
+|---------|--------|
+| `restore skipped` + FileNotFound | UUID changed or dir cleaned |
+| `restore skipped` + InvalidManifest / UnsupportedStoreVersion | Wrong magic/version; hard break |
+| `restore skipped` + GHOSTSNP decode errors | Corrupt `ready.gsnp` or format drift |
+| `restore disabled reason=snapshot-limit-zero` | Config |
+| `restore unavailable reason=no-session-id` | apprt did not pass UUID |
+| No `save enabled` in debug logs | Persist mode disabled or no session id |
+| Final flush skips large history rewrite | Quit budget (SPEC REQ-SNAPSHOT-002/026) |

@@ -1366,10 +1366,16 @@ fn resizeCols(
             break :wrapped wrapped;
         };
 
+        // The cursor pin may remain valid even when its old active Y is no
+        // longer in bounds after a row shrink. Preserve the pin for reflow, but
+        // don't preserve rows beneath an off-screen old coordinate: Debug would
+        // trap on unsigned underflow and Release would grow blank history.
+        const remaining_rows: usize = if (c.y < self.rows) self.rows - c.y - 1 else 0;
+
         break :cursor .{
             .tracked_pin = c.pin orelse try self.trackPin(p),
             .untrack = c.pin == null,
-            .remaining_rows = self.rows -| (c.y + 1),
+            .remaining_rows = remaining_rows,
             .wrapped_rows = wrapped,
         };
     } else null;
@@ -6572,6 +6578,15 @@ pub fn getTopLeft(self: *const PageList, tag: point.Tag) Pin {
             unreachable; // assertion: we always have enough rows for active
         },
     };
+}
+
+/// Return the generation of the oldest complete history page, if any.
+/// Recycled pages receive a fresh serial, so this detects history replacement
+/// even when pruning keeps the complete-page count unchanged.
+pub fn oldestHistoryPageSerial(self: *const PageList) ?u64 {
+    var node = self.getTopLeft(.active).node.prev orelse return null;
+    while (node.prev) |prev| node = prev;
+    return node.serial;
 }
 
 /// Returns the bottom right of the screen for the given tag. This can
@@ -17854,6 +17869,31 @@ test "PageList resize reflow less cols cursor not on last line preserves locatio
         .x = 0,
         .y = 0,
     } }, s.pointFromPin(.active, p.*).?);
+}
+
+test "PageList resize reflow less cols and rows with cursor on old bottom row" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 99, .rows = 22 });
+    defer s.deinit();
+
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 21 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resize(.{
+        .cols = 54,
+        .rows = 19,
+        .reflow = true,
+        .cursor = .{
+            .x = 0,
+            .y = 21,
+            .pin = p,
+        },
+    });
+
+    try testing.expectEqual(@as(usize, 54), s.cols);
+    try testing.expectEqual(@as(usize, 19), s.rows);
 }
 
 test "PageList resize reflow less cols copy style" {

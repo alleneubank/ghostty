@@ -24,6 +24,13 @@ comptime {
     }
 }
 
+var graceful_shutdown_requested: std.atomic.Value(bool) = .init(false);
+
+// Self-pipe so SIGTERM/SIGINT can wake an idle runloop. The handler only
+// write()s (async-signal-safe). Host runtimes (macOS DispatchSource, etc.)
+// watch the read end and call app tick.
+var graceful_shutdown_wake_pipe: [2]std.posix.fd_t = .{ -1, -1 };
+
 /// We export the xev backend we want to use so that the rest of
 /// Ghostty can import this once and have access to the proper
 /// backend.
@@ -371,6 +378,49 @@ pub fn action() ?cli.ghostty.Action {
     return state.?.action;
 }
 
+pub fn requestGracefulShutdown() void {
+    graceful_shutdown_requested.store(true, .monotonic);
+    // Best-effort wake of an idle host runloop (async-signal-safe write).
+    const wr = graceful_shutdown_wake_pipe[1];
+    if (wr >= 0) {
+        _ = std.posix.system.write(wr, "x", 1);
+    }
+}
+
+pub fn consumeGracefulShutdownRequest() bool {
+    const requested = graceful_shutdown_requested.swap(false, .monotonic);
+    if (requested) drainGracefulShutdownWakePipe();
+    return requested;
+}
+
+/// Read end of the graceful-shutdown self-pipe, or -1 if unavailable.
+/// Host runtimes may poll/DispatchSource this fd and call app tick when
+/// readable so idle processes observe SIGTERM/SIGINT.
+pub fn gracefulShutdownWakeReadFd() std.posix.fd_t {
+    return graceful_shutdown_wake_pipe[0];
+}
+
+fn drainGracefulShutdownWakePipe() void {
+    const rd = graceful_shutdown_wake_pipe[0];
+    if (rd < 0) return;
+    var buf: [64]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(rd, &buf) catch break;
+        if (n == 0) break;
+        if (n < buf.len) break;
+    }
+}
+
+fn resetGracefulShutdownRequestForTest() void {
+    graceful_shutdown_requested.store(false, .monotonic);
+    drainGracefulShutdownWakePipe();
+}
+
+fn gracefulShutdownSignalHandler(_: std.posix.SIG) callconv(.c) void {
+    requestGracefulShutdown();
+}
+
+
 /// This represents the global process state. There should only
 /// be one of these at any given moment. This is extracted into a dedicated
 /// struct because it is reused by main and the static C lib.
@@ -412,6 +462,17 @@ pub const GlobalState = struct {
 
         const p = std.posix;
 
+        // Non-blocking self-pipe so the signal handler can wake the host
+        // runloop without calling non-async-signal-safe APIs.
+        if (graceful_shutdown_wake_pipe[0] < 0) {
+            if (@import("lib/compat/fd.zig").pipe2(.{
+                .CLOEXEC = true,
+                .NONBLOCK = true,
+            })) |fds| {
+                graceful_shutdown_wake_pipe = fds;
+            } else |_| {}
+        }
+
         var sa: p.Sigaction = .{
             .handler = .{ .handler = p.SIG.IGN },
             .mask = p.sigemptyset(),
@@ -424,6 +485,14 @@ pub const GlobalState = struct {
         // be fixed one day but for now this helps make this a bit more
         // robust.
         p.sigaction(p.SIG.PIPE, &sa, null);
+
+        const graceful_shutdown_sa: p.Sigaction = .{
+            .handler = .{ .handler = gracefulShutdownSignalHandler },
+            .mask = p.sigemptyset(),
+            .flags = 0,
+        };
+        p.sigaction(p.SIG.TERM, &graceful_shutdown_sa, null);
+        p.sigaction(p.SIG.INT, &graceful_shutdown_sa, null);
     }
 };
 
@@ -444,3 +513,14 @@ pub const ResourceLimits = struct {
         if (self.nofile) |lim| internal_os.restoreMaxFiles(lim);
     }
 };
+
+test "graceful shutdown request flag is one-shot" {
+    const testing = std.testing;
+
+    resetGracefulShutdownRequestForTest();
+    try testing.expect(!consumeGracefulShutdownRequest());
+
+    requestGracefulShutdown();
+    try testing.expect(consumeGracefulShutdownRequest());
+    try testing.expect(!consumeGracefulShutdownRequest());
+}

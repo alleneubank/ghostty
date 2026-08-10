@@ -2268,6 +2268,10 @@ keybind: Keybinds = .{},
 /// integration, such as preserving working directories. See `shell-integration`
 /// for more information.
 ///
+/// This option controls only the window geometry and layout restoration. It
+/// does not affect scrollback persistence, which is controlled independently
+/// by `scrollback-snapshot-limit`.
+///
 /// There are three valid values for this configuration:
 ///
 ///   * `default` will use the default system behavior. On macOS, this
@@ -2294,6 +2298,83 @@ keybind: Keybinds = .{},
 ///
 /// This is currently only supported on macOS. This has no effect on Linux.
 @"window-save-state": WindowSaveState = .default,
+
+/// The maximum size in bytes of the per-surface on-disk history PAGE log
+/// (`history.primary`). When a stable session identifier is available, Ghostty
+/// periodically writes terminal state under the session directory and restores
+/// it on next launch. This is independent of `window-save-state`.
+///
+/// This cap applies only to the history PAGE log. The READY checkpoint
+/// (`ready.gsnp`) and tiny GSSM manifest are rewritten as small fixed-shape
+/// files bounded by grid size and internal caps.
+///
+/// Valid values are:
+///
+///   * `0` disables persisted scrollback entirely.
+///   * Any positive value sets the byte cap of the history PAGE log per surface.
+///
+/// `scrollback-persist-mode = disabled` also disables persisted scrollback.
+/// Use whichever option makes the intent clearer for your deployment.
+///
+/// The default is 10MB (`10485760`). Per-surface total disk usage is
+/// approximately this value plus a small constant for READY and the manifest.
+///
+/// This can be changed at runtime but will only affect newly saved state.
+///
+/// This is currently only supported on macOS. This has no effect on Linux.
+@"scrollback-snapshot-limit": usize = 10 * 1024 * 1024,
+
+/// The maximum time, in milliseconds, between READY checkpoint rewrites while
+/// scrollback persistence is dirty.
+///
+/// Lower values reduce the amount of visible screen state that can be lost in
+/// a crash at the cost of more frequent small file replacements. Higher values
+/// reduce background IO but allow visible screen state to remain dirty longer.
+///
+/// The default is `5000`.
+///
+/// This is currently only supported on macOS. This has no effect on Linux.
+@"scrollback-persist-screen-interval-ms": u32 = 5_000,
+
+/// Controls append batching for the history PAGE log.
+///
+/// The value is a comma-separated `key:value` list:
+///
+///   * `pages` is the number of newly completed history pages that can be
+///     batched before appending PAGE records.
+///   * `ms` is the maximum age, in milliseconds, before pending history pages
+///     are appended even if the page count has not reached `pages`.
+///
+/// READY is still rewritten according to
+/// `scrollback-persist-screen-interval-ms`; this only batches history appends.
+///
+/// The default is `pages:16,ms:5000`.
+///
+/// This is currently only supported on macOS. This has no effect on Linux.
+@"scrollback-persist-row-batch": ScrollbackPersistRowBatch = .{},
+
+/// Controls whether persisted scrollback is written.
+///
+/// Valid values are:
+///
+///   * `enabled` persists the primary screen and history pages.
+///   * `disabled` disables persisted scrollback entirely.
+///
+/// The default is `enabled`.
+///
+/// This is currently only supported on macOS. This has no effect on Linux.
+@"scrollback-persist-mode": ScrollbackPersistMode = .enabled,
+
+/// Number of days to retain stale persisted scrollback session directories.
+///
+/// Values above the internal maximum are clamped to 365 days to prevent stale
+/// session data from growing without bound. A value of `0` keeps only sessions
+/// touched during the current cleanup interval.
+///
+/// The default is `7`.
+///
+/// This is currently only supported on macOS. This has no effect on Linux.
+@"scrollback-persist-retention-days": u32 = 7,
 
 /// Resize the window in discrete increments of the focused surface's cell size.
 /// If this is disabled, surfaces are resized in pixel increments. Currently
@@ -9278,6 +9359,50 @@ pub const WindowSaveState = enum {
     always,
 };
 
+/// See scrollback-persist-row-batch
+pub const ScrollbackPersistRowBatch = struct {
+    const Self = @This();
+
+    /// Complete history pages to batch before appending.
+    pages: u32 = 16,
+    ms: u32 = 5_000,
+
+    pub fn parseCLI(self: *Self, alloc: Allocator, input: ?[]const u8) !void {
+        self.* = try cli.args.parseAutoStruct(
+            Self,
+            alloc,
+            input orelse return error.ValueRequired,
+            self.*,
+        );
+    }
+
+    pub fn clone(self: *const Self, _: Allocator) error{}!Self {
+        return self.*;
+    }
+
+    pub fn equal(self: Self, other: Self) bool {
+        return std.meta.eql(self, other);
+    }
+
+    pub fn formatEntry(self: Self, formatter: formatterpkg.EntryFormatter) !void {
+        var buf: [64]u8 = undefined;
+        try formatter.formatEntry(
+            []const u8,
+            std.fmt.bufPrint(
+                &buf,
+                "pages:{},ms:{}",
+                .{ self.pages, self.ms },
+            ) catch return error.OutOfMemory,
+        );
+    }
+};
+
+/// See scrollback-persist-mode
+pub const ScrollbackPersistMode = enum {
+    enabled,
+    disabled,
+};
+
 /// See window-new-tab-position
 pub const WindowNewTabPosition = enum {
     current,
@@ -11082,4 +11207,67 @@ test "compatibility: window new-window" {
             cfg.@"macos-dock-drop-behavior",
         );
     }
+}
+
+test "scrollback-snapshot-limit docs describe history page log cap" {
+    const testing = std.testing;
+    const source = @embedFile("Config.zig");
+
+    try testing.expect(std.mem.indexOf(
+        u8,
+        source,
+        "The maximum size in bytes of the per-surface on-disk history PAGE log",
+    ) != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        source,
+        "This cap applies only to the history PAGE log.",
+    ) != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        source,
+        "Any positive value sets the byte cap of the history PAGE log per surface.",
+    ) != null);
+}
+
+test "persisted scrollback config knobs parse" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var cfg = try Config.default(alloc);
+    defer cfg.deinit();
+    var it: TestIterator = .{ .data = &.{
+        "--scrollback-persist-screen-interval-ms=9000",
+        "--scrollback-persist-row-batch=pages:32,ms:1500",
+        "--scrollback-persist-mode=enabled",
+        "--scrollback-persist-retention-days=30",
+    } };
+    try cfg.loadIter(alloc, &it);
+    try cfg.finalize();
+
+    try testing.expectEqual(@as(u32, 9000), cfg.@"scrollback-persist-screen-interval-ms");
+    try testing.expectEqual(
+        ScrollbackPersistRowBatch{ .pages = 32, .ms = 1500 },
+        cfg.@"scrollback-persist-row-batch",
+    );
+    try testing.expectEqual(ScrollbackPersistMode.enabled, cfg.@"scrollback-persist-mode");
+    try testing.expectEqual(@as(u32, 30), cfg.@"scrollback-persist-retention-days");
+}
+
+test "scrollback-snapshot-limit docs mention persist mode disabled" {
+    const testing = std.testing;
+    const source = @embedFile("Config.zig");
+
+    // Match the doc comment body (line-wrapped across `///` lines), not this
+    // test's own string literal — require two independent doc-only fragments.
+    try testing.expect(std.mem.indexOf(
+        u8,
+        source,
+        "`scrollback-persist-mode = disabled` also disables persisted scrollback",
+    ) != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        source,
+        "Use whichever option makes the intent clearer for your",
+    ) != null);
 }
