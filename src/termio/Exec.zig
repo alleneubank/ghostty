@@ -60,6 +60,10 @@ pub fn deinit(self: *Exec) void {
     self.subprocess.deinit();
 }
 
+pub fn beginGracefulShutdown(self: *Exec) void {
+    self.subprocess.requestStop();
+}
+
 /// Call to initialize the terminal state as necessary for this backend.
 /// This is called before any termio begins. This should not be called
 /// after termio begins because it may put the internal terminal state
@@ -166,7 +170,7 @@ pub fn threadEnter(
         switch (self.subprocess.process orelse break :flatpak) {
             // If we're in flatpak and we have a flatpak command
             // then we can run the special flatpak logic for watching.
-            .flatpak => |*c| c.waitXev(
+            .flatpak => |c| c.waitXev(
                 td.loop,
                 &td.backend.exec.flatpak_wait_c,
                 termio.Termio.ThreadData,
@@ -196,6 +200,9 @@ pub fn threadEnter(
 pub fn threadExit(self: *Exec, td: *termio.Termio.ThreadData) void {
     assert(td.backend == .exec);
     const exec = &td.backend.exec;
+
+    if (comptime build_config.flatpak)
+        FlatpakHostCommand.cancelWaitXev(&exec.flatpak_wait_c);
 
     if (exec.exited) self.subprocess.externalExit();
     self.subprocess.stop();
@@ -285,12 +292,26 @@ fn processExitCommon(td: *termio.Termio.ThreadData, exit_code: u32) void {
 
     // We always notify the surface immediately that the child has
     // exited and some metadata about the exit.
-    _ = td.surface_mailbox.push(.{
+    if (!notifyChildExit(td.surface_mailbox, exit_code, runtime_ms)) {
+        td.surface_mailbox.surface.deferChildExit(.{
+            .exit_code = exit_code,
+            .runtime_ms = runtime_ms,
+        });
+        log.warn("coalescing child exit notification because app mailbox is full", .{});
+    }
+}
+
+fn notifyChildExit(mailbox: anytype, exit_code: u32, runtime_ms: u64) bool {
+    return mailbox.push(.{
         .child_exited = .{
             .exit_code = exit_code,
             .runtime_ms = runtime_ms,
         },
-    }, .{ .forever = {} });
+    }, .{ .instant = {} }) != 0;
+}
+
+fn notifyPasswordInput(surface: anytype, password_input: bool) void {
+    surface.deferPasswordInput(password_input);
 }
 
 fn processExit(
@@ -310,8 +331,15 @@ fn flatpakExit(
     _: *FlatpakHostCommand.Completion,
     r: FlatpakHostCommand.WaitError!u8,
 ) void {
-    const exit_code = r catch unreachable;
+    const exit_code = flatpakExitCode(r);
     processExitCommon(td_.?, exit_code);
+}
+
+fn flatpakExitCode(result: anyerror!u8) u32 {
+    return result catch |err| {
+        log.warn("Flatpak host command failed before exit err={}", .{err});
+        return 1;
+    };
 }
 
 fn termiosTimer(
@@ -377,12 +405,12 @@ fn termiosTimer(
             }
         }
 
-        // We have to notify the surface that we're in password input.
-        // We must block on this because the balanced true/false state
-        // of this is critical to apprt behavior.
-        _ = td.surface_mailbox.push(.{
-            .password_input = password_input,
-        }, .{ .forever = {} });
+        // Preserve the balanced state during normal contention without tying
+        // surface teardown to main-thread mailbox progress.
+        // This is a coalesced surface-owned slot rather than an App mailbox
+        // message. The latest password-input state therefore survives a full
+        // app queue and is consumed by App.tick.
+        notifyPasswordInput(td.surface_mailbox.surface, password_input);
     }
 
     // Repeat the timer
@@ -587,6 +615,20 @@ const Subprocess = struct {
         @cInclude("unistd.h");
     });
 
+    const process_group_retry_limit: usize = 10;
+    const process_exit_retry_limit: usize = 100;
+    const process_retry_interval_ms: u64 = 10;
+
+    const NativeReaperNode = struct {
+        next: ?*NativeReaperNode = null,
+        pid: c.pid_t = 0,
+        kill_requested: bool = false,
+    };
+
+    var native_reaper_init_mutex: std.Io.Mutex = .init;
+    var native_reaper_started = false;
+    var native_reaper_head: std.atomic.Value(?*NativeReaperNode) = .init(null);
+
     arena: std.heap.ArenaAllocator,
     cwd: ?[:0]const u8,
     env: ?EnvMap,
@@ -595,6 +637,7 @@ const Subprocess = struct {
     screen_size: renderer.ScreenSize,
     pty: ?Pty = null,
     process: ?Process = null,
+    native_reaper_node: ?*NativeReaperNode = null,
 
     rt_pre_exec_info: Command.RtPreExecInfo,
     rt_post_fork_info: Command.RtPostForkInfo,
@@ -605,7 +648,7 @@ const Subprocess = struct {
         fork_exec: Command,
 
         /// Flatpak DBus command
-        flatpak: FlatpakHostCommand,
+        flatpak: *FlatpakHostCommand,
     };
 
     const ArgsFormatter = struct {
@@ -819,10 +862,12 @@ const Subprocess = struct {
         // Add the environment variables that override any others.
         {
             var it = cfg.env_override.iterator();
-            while (it.next()) |entry| try env.put(
-                entry.key_ptr.*,
-                entry.value_ptr.*,
-            );
+            while (it.next()) |entry| {
+                try env.put(
+                    entry.key_ptr.*,
+                    entry.value_ptr.*,
+                );
+            }
         }
 
         // Build our args list
@@ -941,49 +986,27 @@ const Subprocess = struct {
 
         log.debug("starting command command={f}", .{ArgsFormatter{ .args = self.args }});
 
+        const use_flatpak_host_command =
+            (comptime build_config.flatpak) and internal_os.isFlatpak();
+
         // If we can't access the cwd, then don't set any cwd and inherit.
         // This is important because our cwd can be set by the shell (OSC 7)
         // and we don't want to break new windows.
         const cwd: ?[:0]const u8 = if (self.cwd) |proposed| cwd: {
-            if ((comptime build_config.flatpak) and internal_os.isFlatpak()) {
-                // Flatpak sandboxing prevents access to certain reserved paths
-                // regardless of configured permissions. Perform a test spawn
-                // to get around this problem
-                //
-                // https://docs.flatpak.org/en/latest/sandbox-permissions.html#reserved-paths
-                log.info("flatpak detected, will use host command to verify cwd access", .{});
-                const dev_null = try std.Io.Dir.cwd().openFile(
-                    global.io(),
-                    "/dev/null",
-                    .{ .mode = .read_write },
-                );
-                defer dev_null.close(global.io());
-                var cmd: internal_os.FlatpakHostCommand = .{
-                    .argv = &[_][]const u8{
-                        "/bin/sh",
-                        "-c",
-                        ":",
-                    },
-                    .cwd = proposed,
-                    .stdin = dev_null.handle,
-                    .stdout = dev_null.handle,
-                    .stderr = dev_null.handle,
-                };
-                _ = cmd.spawn(alloc) catch |err| {
-                    log.warn("cannot spawn command at cwd, ignoring: {}", .{err});
-                    break :cwd null;
-                };
-                _ = try cmd.wait();
-
-                break :cwd proposed;
-            }
-
-            if (std.Io.Dir.cwd().access(global.io(), proposed, .{})) {
-                break :cwd proposed;
-            } else |err| {
-                log.warn("cannot access cwd, ignoring: {}", .{err});
+            const Access = struct {
+                fn access(_: *@This(), path: [:0]const u8) !void {
+                    try std.Io.Dir.cwd().access(global.io(), path, .{});
+                }
+            };
+            var access: Access = .{};
+            break :cwd resolveWorkingDirectoryWith(
+                proposed,
+                use_flatpak_host_command,
+                &access,
+            ) orelse {
+                log.warn("cannot access cwd, ignoring path={s}", .{proposed});
                 break :cwd null;
-            }
+            };
         } else null;
 
         // In flatpak, we use the HostCommand to execute our shell.
@@ -993,29 +1016,44 @@ const Subprocess = struct {
                 break :flatpak;
             }
 
-            // Flatpak command must have a stable pointer.
-            self.process = .{ .flatpak = .{
+            // The GLib worker can outlive the surface and Ghostty's global
+            // allocator during C-API teardown. Give all detached command
+            // state process-lifetime allocation, as with detached signaling.
+            const detached_alloc = std.heap.c_allocator;
+            const cmd = try FlatpakHostCommand.create(detached_alloc, .{
                 .argv = self.args,
                 .cwd = cwd,
                 .env = if (self.env) |*env| env else null,
                 .stdin = pty.slave,
                 .stdout = pty.slave,
                 .stderr = pty.slave,
-            } };
-            var cmd = &self.process.?.flatpak;
-            const pid = try cmd.spawn(alloc);
-            errdefer killCommandFlatpak(cmd);
-
-            log.info("started subcommand on host via flatpak API path={s} pid={}", .{
-                self.args[0],
-                pid,
             });
+            errdefer cmd.release();
+            try startFlatpakCommandNonBlocking(FlatpakHostCommand, cmd, detached_alloc);
+            self.process = .{ .flatpak = cmd };
+
+            log.info("starting subcommand on host via flatpak API path={s}", .{self.args[0]});
 
             return .{
                 .read = pty.master,
                 .write = pty.master,
             };
         }
+
+        // Establish the ownership receiver before launching a native child.
+        // Teardown can then hand off the preallocated node without allocating
+        // memory or creating a thread under resource pressure.
+        if (comptime builtin.os.tag != .windows) {
+            try ensureNativeReaperStarted();
+            self.native_reaper_node = try std.heap.c_allocator.create(NativeReaperNode);
+            self.native_reaper_node.?.* = .{};
+        }
+        errdefer if (!in_child) {
+            if (self.native_reaper_node) |node| {
+                std.heap.c_allocator.destroy(node);
+                self.native_reaper_node = null;
+            }
+        };
 
         // Build our subcommand
         var cmd: Command = .{
@@ -1071,11 +1109,20 @@ const Subprocess = struct {
                     return err;
                 },
 
+                // POSIX fork assigns the child PID before the runtime's
+                // parent-side hook runs. If that hook rejects startup, the
+                // child still belongs to us and must be handed to the
+                // detached reaper before this local command is discarded.
+                error.PostForkError => {
+                    if (comptime builtin.os.tag != .windows) {
+                        const handoff = self.takeNativeChildForReaper(&cmd);
+                        transferNativePid(handoff.node, handoff.pid);
+                    }
+                    return err;
+                },
+
                 else => return err,
             }
-        };
-        errdefer killCommand(&cmd) catch |err| {
-            log.warn("error killing command during cleanup err={}", .{err});
         };
         log.info("started subcommand path={s} pid={?}", .{ self.args[0], cmd.pid });
 
@@ -1104,28 +1151,40 @@ const Subprocess = struct {
     /// Called to notify that we exited externally so we can unset our
     /// running state.
     pub fn externalExit(self: *Subprocess) void {
+        if (self.process) |process| switch (process) {
+            .flatpak => |command| if (comptime build_config.flatpak) command.release(),
+            .fork_exec => if (self.native_reaper_node) |node| {
+                std.heap.c_allocator.destroy(node);
+                self.native_reaper_node = null;
+            },
+        };
         self.process = null;
     }
 
-    /// Stop the subprocess. This is safe to call anytime. This will wait
-    /// for the subprocess to register that it has been signalled, but not
-    /// for it to terminate, so it will not block.
+    /// Request subprocess shutdown without waiting for process exit.
+    /// This does not close the pty.
+    pub fn requestStop(self: *Subprocess) void {
+        switch (self.process orelse return) {
+            .fork_exec => |*cmd| requestCommandStop(cmd) catch |err|
+                log.err("error sending SIGHUP to command err={}", .{err}),
+
+            .flatpak => |cmd| if (comptime build_config.flatpak) {
+                requestCommandStopFlatpak(cmd) catch |err|
+                    log.err("error sending SIGHUP to command err={}", .{err});
+            },
+        }
+    }
+
+    /// Stop the subprocess and wait for process exit when supported.
     /// This does not close the pty.
     pub fn stop(self: *Subprocess) void {
         switch (self.process orelse return) {
             .fork_exec => |*cmd| {
-                // Note: this will also wait for the command to exit, so
-                // DO NOT call cmd.wait
-                killCommand(cmd) catch |err|
-                    log.err("error sending SIGHUP to command, may hang: {}", .{err});
+                self.stopNativeCommand(cmd);
             },
 
-            .flatpak => |*cmd| if (comptime build_config.flatpak) {
-                killCommandFlatpak(cmd) catch |err|
-                    log.err("error sending SIGHUP to command, may hang: {}", .{err});
-                _ = cmd.wait() catch |err|
-                    log.err("error waiting for command to exit: {}", .{err});
-            },
+            .flatpak => |cmd| if (comptime build_config.flatpak)
+                stopFlatpakCommandNonBlocking(FlatpakHostCommand, cmd),
         }
 
         self.process = null;
@@ -1157,24 +1216,110 @@ const Subprocess = struct {
     /// Kill the underlying subprocess. This sends a SIGHUP to the child
     /// process. This also waits for the command to exit and will return the
     /// exit code.
-    fn killCommand(command: *Command) !void {
+    fn requestCommandStop(command: *Command) !void {
         if (command.pid) |pid| {
             switch (builtin.os.tag) {
                 .windows => {
                     if (windows.exp.kernel32.TerminateProcess(pid, 0) == windows.FALSE) {
                         return windows.unexpectedError(windows.GetLastError());
                     }
-
-                    _ = try command.wait(false);
                 },
 
-                else => try killPid(pid),
+                else => try signalPid(pid),
             }
         }
     }
 
-    fn killPid(pid: c.pid_t) !void {
-        const pgid = getpgid(pid) orelse return;
+    fn stopNativeCommand(self: *Subprocess, command: *Command) void {
+        if (builtin.os.tag == .windows) {
+            requestCommandStop(command) catch |err| {
+                log.err("error stopping Windows command: {}", .{err});
+                return;
+            };
+            _ = command.wait(false) catch |err|
+                log.err("error waiting for Windows command: {}", .{err});
+            return;
+        }
+
+        const node = self.native_reaper_node orelse {
+            log.err("native subprocess missing preallocated reaper ownership", .{});
+            return;
+        };
+        const pid = command.pid orelse {
+            std.heap.c_allocator.destroy(node);
+            self.native_reaper_node = null;
+            return;
+        };
+
+        var transferred = false;
+        const Reaper = struct {
+            node: *NativeReaperNode,
+            transferred: *bool,
+
+            fn transfer(reaper: *@This(), child_pid: c.pid_t) void {
+                transferNativePid(reaper.node, child_pid);
+                reaper.transferred.* = true;
+            }
+        };
+        var reaper: Reaper = .{ .node = node, .transferred = &transferred };
+
+        requestCommandStop(command) catch |err| {
+            log.warn("native subprocess stop request failed pid={} err={}", .{ pid, err });
+            reaper.transfer(pid);
+        };
+        if (!transferred) waitForPidExitOwnedWith(
+            pid,
+            process_exit_retry_limit,
+            WaitOps,
+            &reaper,
+        );
+
+        if (!transferred) std.heap.c_allocator.destroy(node);
+        self.native_reaper_node = null;
+        command.pid = null;
+    }
+
+    const NativeChildHandoff = struct {
+        node: *NativeReaperNode,
+        pid: c.pid_t,
+    };
+
+    fn takeNativeChildForReaper(
+        self: *Subprocess,
+        command: *Command,
+    ) NativeChildHandoff {
+        const node = self.native_reaper_node orelse
+            @panic("native subprocess missing preallocated reaper ownership");
+        const pid = command.pid orelse
+            @panic("native subprocess startup failure missing child PID");
+
+        // Clear both local owners before publishing the node. The caller's
+        // startup errdefer must not destroy a node that the reaper now owns.
+        self.native_reaper_node = null;
+        command.pid = null;
+        return .{ .node = node, .pid = pid };
+    }
+
+    fn signalPid(pid: c.pid_t) !void {
+        return signalPidWithGroupRetryLimit(pid, process_group_retry_limit);
+    }
+
+    fn signalPidWithGroupRetryLimit(pid: c.pid_t, retry_limit: usize) !void {
+        const pgid = getpgidWithRetryLimit(pid, retry_limit) orelse {
+            // The child can still share Ghostty's process group before setsid.
+            // Signaling that group would kill Ghostty itself, but skipping the
+            // signal leaves teardown waiting on a child that was never asked
+            // to exit. Target the direct child until it owns a safe group.
+            switch (posix.errno(c.kill(pid, c.SIGHUP))) {
+                .SUCCESS => log.debug("process signaled directly pid={}", .{pid}),
+                .SRCH => {},
+                else => |err| {
+                    log.warn("error signaling process pid={} err={}", .{ pid, err });
+                    return error.KillFailed;
+                },
+            }
+            return;
+        };
 
         // It is possible to send a killpg between the time that
         // our child process calls setsid but before or simultaneous
@@ -1183,68 +1328,204 @@ const Subprocess = struct {
         // and repeatedly kill the process group until all
         // descendents are well and truly dead. We will not rest
         // until the entire family tree is obliterated.
-        while (true) {
-            switch (posix.errno(c.killpg(pgid, c.SIGHUP))) {
-                .SUCCESS => log.debug("process group killed pgid={}", .{pgid}),
-                else => |err| killpg: {
-                    if ((comptime builtin.target.os.tag.isDarwin()) and
-                        err == .PERM)
-                    {
-                        log.debug("killpg failed with EPERM, expected on Darwin and ignoring", .{});
-                        break :killpg;
-                    }
+        switch (posix.errno(c.killpg(pgid, c.SIGHUP))) {
+            .SUCCESS => log.debug("process group signaled pgid={}", .{pgid}),
+            else => |err| killpg: {
+                if ((comptime builtin.target.os.tag.isDarwin()) and
+                    err == .PERM)
+                {
+                    log.debug("killpg failed with EPERM, expected on Darwin and ignoring", .{});
+                    break :killpg;
+                }
 
-                    log.warn("error killing process group pgid={} err={}", .{ pgid, err });
-                    return error.KillFailed;
-                },
-            }
-
-            // See Command.zig wait for why we specify WNOHANG.
-            // The gist is that it lets us detect when children
-            // are still alive without blocking so that we can
-            // kill them again.
-            const res_pid = while (true) {
-                const rc = posix.system.waitpid(pid, null, std.c.W.NOHANG);
-                if (posix.errno(rc) == .INTR) continue;
-                break rc;
-            };
-            log.debug("waitpid result={}", .{res_pid});
-            if (res_pid != 0) break;
-            try std.Io.sleep(global.io(), .fromMilliseconds(10), .awake);
+                log.warn("error killing process group pgid={} err={}", .{ pgid, err });
+                return error.KillFailed;
+            },
         }
     }
 
-    fn getpgid(pid: c.pid_t) ?c.pid_t {
+    const WaitOps = struct {
+        fn waitpid(child_pid: c.pid_t) c.pid_t {
+            const rc = posix.system.waitpid(child_pid, null, std.c.W.NOHANG);
+            // EINTR is another incomplete poll. Let the bounded outer
+            // loop account for it instead of retrying indefinitely here.
+            return if (posix.errno(rc) == .INTR) 0 else rc;
+        }
+
+        fn signal(child_pid: c.pid_t) !void {
+            // The initial graceful request already waited for setsid. Do not
+            // repeat that delay on every teardown poll.
+            try signalPidWithGroupRetryLimit(child_pid, 0);
+        }
+
+        fn sleep() !void {
+            try std.Io.sleep(
+                global.io(),
+                .fromMilliseconds(process_retry_interval_ms),
+                .awake,
+            );
+        }
+    };
+
+    fn waitForPidExitOwnedWith(
+        pid: c.pid_t,
+        retry_limit: usize,
+        comptime Waiter: type,
+        reaper: anytype,
+    ) void {
+        waitForPidExitWith(pid, retry_limit, Waiter) catch |err| {
+            reaper.transfer(pid);
+            log.warn(
+                "process ownership transferred to detached reaper pid={} err={}",
+                .{ pid, err },
+            );
+        };
+    }
+
+    fn ensureNativeReaperStarted() !void {
+        native_reaper_init_mutex.lockUncancelable(global.io());
+        defer native_reaper_init_mutex.unlock(global.io());
+        if (native_reaper_started) return;
+
+        const thread = try std.Thread.spawn(.{}, nativeReaperMain, .{});
+        thread.setName(global.io(), "subprocess-reaper") catch {};
+        thread.detach();
+        native_reaper_started = true;
+    }
+
+    fn transferNativePid(node: *NativeReaperNode, pid: c.pid_t) void {
+        node.pid = pid;
+        node.kill_requested = false;
+        var head = native_reaper_head.load(.monotonic);
+        while (true) {
+            node.next = head;
+            head = native_reaper_head.cmpxchgWeak(
+                head,
+                node,
+                .release,
+                .monotonic,
+            ) orelse return;
+        }
+    }
+
+    fn nativeReaperMain() void {
+        var io_impl: std.Io.Threaded = .init(std.heap.c_allocator, .{});
+        defer io_impl.deinit();
+        const io_ = io_impl.io();
+        var pending: ?*NativeReaperNode = null;
+
+        while (true) {
+            var incoming = native_reaper_head.swap(null, .acquire);
+            while (incoming) |node| {
+                incoming = node.next;
+                node.next = pending;
+                pending = node;
+            }
+
+            var current = pending;
+            pending = null;
+            while (current) |node| {
+                current = node.next;
+                if (reapNativePidStep(node)) {
+                    std.heap.c_allocator.destroy(node);
+                } else {
+                    node.next = pending;
+                    pending = node;
+                }
+            }
+
+            std.Io.sleep(
+                io_,
+                .fromMilliseconds(process_retry_interval_ms),
+                .awake,
+            ) catch {};
+        }
+    }
+
+    fn reapNativePidStep(node: *NativeReaperNode) bool {
+        if (!node.kill_requested) {
+            const pgid = getpgidWithRetryLimit(node.pid, 0);
+            const kill_result = if (pgid) |value|
+                c.killpg(value, c.SIGKILL)
+            else
+                c.kill(node.pid, c.SIGKILL);
+            switch (posix.errno(kill_result)) {
+                .SUCCESS, .SRCH => node.kill_requested = true,
+                else => |err| log.warn(
+                    "detached reaper signal failed pid={} err={}",
+                    .{ node.pid, err },
+                ),
+            }
+        }
+
+        const result = posix.system.waitpid(node.pid, null, std.c.W.NOHANG);
+        return switch (posix.errno(result)) {
+            .SUCCESS => result != 0,
+            .CHILD => true,
+            .INTR => false,
+            else => |err| result: {
+                log.warn("detached reaper wait failed pid={} err={}", .{ node.pid, err });
+                break :result false;
+            },
+        };
+    }
+
+    fn waitForPidExitWith(
+        pid: c.pid_t,
+        retry_limit: usize,
+        comptime Ops: type,
+    ) !void {
+        for (0..retry_limit) |attempt| {
+            const res_pid = Ops.waitpid(pid);
+            log.debug("waitpid result={}", .{res_pid});
+            if (res_pid != 0) return;
+            try Ops.signal(pid);
+            if (attempt + 1 < retry_limit) try Ops.sleep();
+        }
+        return error.ProcessExitTimeout;
+    }
+
+    fn getpgidWithRetryLimit(pid: c.pid_t, retry_limit: usize) ?c.pid_t {
         // Get our process group ID. Before the child pid calls setsid
         // the pgid will be ours because we forked it. Its possible that
         // we may be calling this before setsid if we are killing a surface
         // VERY quickly after starting it.
         const my_pgid = c.getpgid(0);
+        if (my_pgid <= 0) return null;
 
-        // We loop while pgid == my_pgid. The expectation if we have a valid
-        // pid is that setsid will eventually be called because it is the
-        // FIRST thing the child process does and as far as I can tell,
-        // setsid cannot fail. I'm sure that's not true, but I'd rather
-        // have a bug reported than defensively program against it now.
+        // The child normally calls setsid immediately, but shutdown must stay
+        // bounded even if startup stalls before that point.
+        var attempt: usize = 0;
         while (true) {
             const pgid = c.getpgid(pid);
+            switch (posix.errno(pgid)) {
+                .SUCCESS => {},
+                .SRCH => return null,
+                else => |err| {
+                    log.warn("error getting pgid for kill err={}", .{err});
+                    return null;
+                },
+            }
             if (pgid == my_pgid) {
+                if (attempt == retry_limit) {
+                    log.warn(
+                        "pgid remained in parent group; using direct child signal pid={} retries={}",
+                        .{ pid, retry_limit },
+                    );
+                    return null;
+                }
                 log.warn("pgid is our own, retrying", .{});
-                std.Io.sleep(global.io(), .fromMilliseconds(10), .awake) catch {};
+                attempt += 1;
+                std.Io.sleep(
+                    global.io(),
+                    .fromMilliseconds(process_retry_interval_ms),
+                    .awake,
+                ) catch {};
                 continue;
             }
 
             // Don't know why it would be zero but its not a valid pid
             if (pgid == 0) return null;
-
-            // If the pid doesn't exist then... we're done!
-            if (pgid == c.ESRCH) return null;
-
-            // If we have an error we're done.
-            if (pgid < 0) {
-                log.warn("error getting pgid for kill", .{});
-                return null;
-            }
 
             return pgid;
         }
@@ -1252,8 +1533,37 @@ const Subprocess = struct {
 
     /// Kill the underlying process started via Flatpak host command.
     /// This sends a signal via the Flatpak API.
-    fn killCommandFlatpak(command: *FlatpakHostCommand) !void {
-        try command.signal(c.SIGHUP, true);
+    fn requestCommandStopFlatpak(command: *FlatpakHostCommand) !void {
+        try command.signalAsync(c.SIGHUP, true);
+    }
+
+    fn startFlatpakCommandNonBlocking(
+        comptime CommandType: type,
+        command: *CommandType,
+        alloc: Allocator,
+    ) !void {
+        try command.spawnAsync(alloc);
+    }
+
+    fn resolveWorkingDirectoryWith(
+        proposed: [:0]const u8,
+        use_host_command: bool,
+        access: anytype,
+    ) ?[:0]const u8 {
+        // The sandbox cannot authoritatively probe a host path. Let the
+        // already-bounded HostCommand attempt report an ordinary start error.
+        if (use_host_command) return proposed;
+        access.access(proposed) catch return null;
+        return proposed;
+    }
+
+    fn stopFlatpakCommandNonBlocking(
+        comptime CommandType: type,
+        command: *CommandType,
+    ) void {
+        command.signalAsync(c.SIGKILL, true) catch |err|
+            log.err("error sending bounded final signal to Flatpak command: {}", .{err});
+        command.release();
     }
 
     /// Get information about the process(es) running within the subprocess.
@@ -2306,4 +2616,205 @@ test "execCommand windows: direct command is passed through unchanged" {
     try testing.expectEqual(2, result.len);
     try testing.expectEqualStrings("C:\\tools\\foo.exe", result[0]);
     try testing.expectEqualStrings("arg with spaces", result[1]);
+}
+
+test "subprocess exit wait is bounded when a child never exits" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const FakeProcess = struct {
+        var wait_count: usize = 0;
+        var signal_count: usize = 0;
+
+        fn waitpid(_: Subprocess.c.pid_t) Subprocess.c.pid_t {
+            wait_count += 1;
+            return 0;
+        }
+
+        fn signal(_: Subprocess.c.pid_t) !void {
+            signal_count += 1;
+        }
+
+        fn sleep() !void {}
+    };
+
+    FakeProcess.wait_count = 0;
+    FakeProcess.signal_count = 0;
+    try testing.expectError(
+        error.ProcessExitTimeout,
+        Subprocess.waitForPidExitWith(42, 3, FakeProcess),
+    );
+    try testing.expectEqual(@as(usize, 3), FakeProcess.wait_count);
+    try testing.expectEqual(@as(usize, 3), FakeProcess.signal_count);
+}
+
+test "post-fork startup failure clears local child ownership for reaping" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    var subprocess: Subprocess = undefined;
+    var node: Subprocess.NativeReaperNode = .{};
+    subprocess.native_reaper_node = &node;
+
+    var command: Command = undefined;
+    command.pid = 42;
+
+    const handoff = subprocess.takeNativeChildForReaper(&command);
+    try testing.expectEqual(@as(?*Subprocess.NativeReaperNode, null), subprocess.native_reaper_node);
+    try testing.expectEqual(@as(?Subprocess.c.pid_t, null), command.pid);
+    try testing.expectEqual(@as(?*Subprocess.NativeReaperNode, &node), handoff.node);
+    try testing.expectEqual(@as(Subprocess.c.pid_t, 42), handoff.pid);
+}
+
+test "flatpak teardown requests stop and releases without waiting" {
+    const testing = std.testing;
+    const FakeCommand = struct {
+        signal_count: usize = 0,
+        release_count: usize = 0,
+        wait_count: usize = 0,
+
+        fn signalAsync(self: *@This(), _: u8, _: bool) !void {
+            self.signal_count += 1;
+        }
+
+        fn release(self: *@This()) void {
+            self.release_count += 1;
+        }
+
+        fn wait(self: *@This()) void {
+            self.wait_count += 1;
+        }
+    };
+
+    var command: FakeCommand = .{};
+    Subprocess.stopFlatpakCommandNonBlocking(FakeCommand, &command);
+    try testing.expectEqual(@as(usize, 1), command.signal_count);
+    try testing.expectEqual(@as(usize, 1), command.release_count);
+    try testing.expectEqual(@as(usize, 0), command.wait_count);
+}
+
+test "child exit notification never waits for app mailbox capacity" {
+    const FakeMailbox = struct {
+        waited_forever: *bool,
+
+        fn push(self: @This(), _: apprt.surface.Message, timeout: anytype) u32 {
+            self.waited_forever.* = @hasField(@TypeOf(timeout), "forever");
+            return 0;
+        }
+    };
+
+    var waited_forever = false;
+    try std.testing.expect(!notifyChildExit(
+        FakeMailbox{ .waited_forever = &waited_forever },
+        0,
+        0,
+    ));
+    try std.testing.expect(!waited_forever);
+}
+
+test "password input notification coalesces without app mailbox capacity" {
+    const FakeSurface = struct {
+        value: ?bool = null,
+
+        fn deferPasswordInput(self: *@This(), value: bool) void {
+            self.value = value;
+        }
+    };
+
+    var surface: FakeSurface = .{};
+    notifyPasswordInput(&surface, true);
+    notifyPasswordInput(&surface, false);
+    try std.testing.expectEqual(@as(?bool, false), surface.value);
+}
+
+test "flatpak startup returns after detached worker launch" {
+    const FakeCommand = struct {
+        async_count: usize = 0,
+        blocking_count: usize = 0,
+
+        fn spawnAsync(self: *@This(), _: Allocator) !void {
+            self.async_count += 1;
+        }
+
+        fn spawn(self: *@This(), _: Allocator) !u32 {
+            self.blocking_count += 1;
+            return 42;
+        }
+    };
+
+    var command: FakeCommand = .{};
+    try Subprocess.startFlatpakCommandNonBlocking(FakeCommand, &command, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), command.async_count);
+    try std.testing.expectEqual(@as(usize, 0), command.blocking_count);
+}
+
+test "Flatpak startup failure becomes an ordinary child exit" {
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        flatpakExitCode(error.FlatpakSpawnFail),
+    );
+}
+
+test "Flatpak working directory selection never performs a synchronous probe" {
+    const FakeAccess = struct {
+        count: usize = 0,
+
+        fn access(self: *@This(), _: [:0]const u8) !void {
+            self.count += 1;
+        }
+    };
+
+    var access: FakeAccess = .{};
+    const proposed: [:0]const u8 = "/host/path";
+    const selected = Subprocess.resolveWorkingDirectoryWith(proposed, true, &access);
+    try std.testing.expectEqualStrings(proposed, selected.?);
+    try std.testing.expectEqual(@as(usize, 0), access.count);
+}
+
+test "timed out subprocess transfers pid to detached reaper" {
+    const FakeWait = struct {
+        fn waitpid(_: Subprocess.c.pid_t) Subprocess.c.pid_t {
+            return 0;
+        }
+
+        fn signal(_: Subprocess.c.pid_t) !void {}
+
+        fn sleep() !void {}
+    };
+    const FakeReaper = struct {
+        pid: ?Subprocess.c.pid_t = null,
+
+        fn transfer(self: *@This(), value: Subprocess.c.pid_t) void {
+            self.pid = value;
+        }
+    };
+
+    var reaper: FakeReaper = .{};
+    Subprocess.waitForPidExitOwnedWith(42, 3, FakeWait, &reaper);
+    try std.testing.expectEqual(@as(?Subprocess.c.pid_t, 42), reaper.pid);
+}
+
+test "subprocess transfers pid ownership after any bounded wait failure" {
+    const FakeWait = struct {
+        fn waitpid(_: Subprocess.c.pid_t) Subprocess.c.pid_t {
+            return 0;
+        }
+
+        fn signal(_: Subprocess.c.pid_t) !void {
+            return error.KillFailed;
+        }
+
+        fn sleep() !void {}
+    };
+    const FakeReaper = struct {
+        pid: ?Subprocess.c.pid_t = null,
+
+        fn transfer(self: *@This(), value: Subprocess.c.pid_t) void {
+            self.pid = value;
+        }
+    };
+
+    var reaper: FakeReaper = .{};
+    Subprocess.waitForPidExitOwnedWith(42, 3, FakeWait, &reaper);
+    try std.testing.expectEqual(@as(?Subprocess.c.pid_t, 42), reaper.pid);
 }

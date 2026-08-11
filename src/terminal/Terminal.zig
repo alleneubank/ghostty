@@ -3833,26 +3833,37 @@ pub fn resize(
     // and alt fails than the reverse.
     try tw.check(.primary_screen);
     const primary = self.screens.get(.primary).?;
+    const primary_reflow = self.modes.get(.wraparound) or primary.reflow_on_next_resize;
     try primary.resize(.{
         .cols = opts.cols,
         .rows = opts.rows,
-        .reflow = self.modes.get(.wraparound),
+        .reflow = primary_reflow,
         .prompt_redraw = self.flags.shell_redraws_prompt,
     });
+    primary.reflow_on_next_resize = false;
 
-    // Alternate screen, if it exists, doesn't reflow. The primary resize
-    // above can't be losslessly undone, so if the alternate resize fails we
-    // replace it with an empty screen at the requested size. If that
-    // also fails, we fall back to the primary screen.
+    // Alternate screen usually doesn't reflow. Exception: one-shot post-
+    // hydration restore sets reflow_on_next_resize so a shrink keeps
+    // restored content addressable (see Screen.reflow_on_next_resize).
+    // Primary resize above can't be losslessly undone, so if the alternate
+    // resize fails we replace it with an empty screen at the requested size.
+    // If that also fails, we fall back to the primary screen.
     if (self.screens.get(.alternate)) |alt| alt: {
+        const alt_reflow = alt.reflow_on_next_resize;
+        const old_no_scrollback = alt.no_scrollback;
+        if (alt_reflow) alt.no_scrollback = false;
+        defer alt.no_scrollback = old_no_scrollback;
+
         const err: ResizeError = resize: {
-            tw.check(.alternate_screen) catch |err| break :resize err;
+            tw.check(.alternate_screen) catch |e| break :resize e;
             alt.resize(.{
                 .cols = opts.cols,
                 .rows = opts.rows,
-                .reflow = false,
-            }) catch |err| break :resize err;
+                .reflow = alt_reflow,
+            }) catch |e| break :resize e;
 
+            if (alt_reflow) alt.pages.viewport = .top;
+            alt.reflow_on_next_resize = false;
             // Resize succeeded.
             break :alt;
         };

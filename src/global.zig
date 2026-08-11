@@ -24,6 +24,20 @@ comptime {
     }
 }
 
+var graceful_shutdown_requested: std.atomic.Value(bool) = .init(false);
+
+// Self-pipe so SIGTERM/SIGINT can wake an idle runloop. The handler only
+// write()s (async-signal-safe). Host runtimes (macOS DispatchSource, etc.)
+// watch the read end and call app tick.
+var graceful_shutdown_wake_pipe: [2]std.posix.fd_t = .{ -1, -1 };
+var graceful_shutdown_consumers: usize = 0;
+var graceful_shutdown_signal_mu: std.Io.Mutex = .init;
+const GracefulShutdownSignalState = if (builtin.os.tag == .windows) struct {} else struct {
+    term: std.posix.Sigaction,
+    int: std.posix.Sigaction,
+};
+var graceful_shutdown_previous_signals: ?GracefulShutdownSignalState = null;
+
 /// We export the xev backend we want to use so that the rest of
 /// Ghostty can import this once and have access to the proper
 /// backend.
@@ -154,7 +168,9 @@ pub fn init(opts: InitOpts) !void {
         self.logging = cli.args.parsePackedStruct(GlobalState.Logging, v) catch .{};
     }
 
-    // Setup our signal handlers before logging
+    // Global initialization may be used for config-only C APIs and tools.
+    // Graceful TERM/INT handling is installed later by an actual App
+    // consumer; process-wide SIGPIPE policy remains global.
     GlobalState.initSignals();
 
     // Setup our Xev backend if we're dynamic
@@ -371,6 +387,120 @@ pub fn action() ?cli.ghostty.Action {
     return state.?.action;
 }
 
+pub fn requestGracefulShutdown() void {
+    graceful_shutdown_requested.store(true, .monotonic);
+    // Best-effort wake of an idle host runloop (async-signal-safe write).
+    const wr = graceful_shutdown_wake_pipe[1];
+    if (wr >= 0) {
+        _ = std.posix.system.write(wr, "x", 1);
+    }
+}
+
+pub fn consumeGracefulShutdownRequest() bool {
+    const requested = graceful_shutdown_requested.swap(false, .monotonic);
+    if (requested) drainGracefulShutdownWakePipe();
+    return requested;
+}
+
+/// Read end of the graceful-shutdown self-pipe, or -1 if unavailable.
+/// Host runtimes may poll/DispatchSource this fd and call app tick when
+/// readable so idle processes observe SIGTERM/SIGINT.
+pub fn gracefulShutdownWakeReadFd() std.posix.fd_t {
+    return graceful_shutdown_wake_pipe[0];
+}
+
+fn drainGracefulShutdownWakePipe() void {
+    const rd = graceful_shutdown_wake_pipe[0];
+    if (rd < 0) return;
+    var buf: [64]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(rd, &buf) catch break;
+        if (n == 0) break;
+        if (n < buf.len) break;
+    }
+}
+
+fn resetGracefulShutdownRequestForTest() void {
+    graceful_shutdown_requested.store(false, .monotonic);
+    drainGracefulShutdownWakePipe();
+}
+
+fn gracefulShutdownSignalHandler(_: std.posix.SIG) callconv(.c) void {
+    requestGracefulShutdown();
+}
+
+fn gracefulShutdownHandlersShouldBeInstalled(
+    consumer_count: usize,
+    wake_pipe_ready: bool,
+) bool {
+    return consumer_count > 0 and wake_pipe_ready;
+}
+
+/// Register one App.tick consumer for graceful TERM/INT handling. Handler
+/// installation fails closed: if the wake pipe is unavailable, default host
+/// signal behavior remains untouched.
+pub fn registerGracefulShutdownConsumer() bool {
+    if (comptime builtin.is_test or builtin.os.tag == .windows) return false;
+
+    const io_ = io();
+    graceful_shutdown_signal_mu.lockUncancelable(io_);
+    defer graceful_shutdown_signal_mu.unlock(io_);
+
+    if (graceful_shutdown_consumers > 0) {
+        graceful_shutdown_consumers += 1;
+        return true;
+    }
+
+    if (graceful_shutdown_wake_pipe[0] < 0) {
+        graceful_shutdown_wake_pipe = @import("lib/compat/fd.zig").pipe2(.{
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+        }) catch |err| {
+            std.log.warn("graceful shutdown handlers unavailable err={}", .{err});
+            return false;
+        };
+    }
+    if (!gracefulShutdownHandlersShouldBeInstalled(1, graceful_shutdown_wake_pipe[0] >= 0))
+        return false;
+
+    const p = std.posix;
+    const signal_action: p.Sigaction = .{
+        .handler = .{ .handler = gracefulShutdownSignalHandler },
+        .mask = p.sigemptyset(),
+        .flags = 0,
+    };
+    var previous_term: p.Sigaction = undefined;
+    var previous_int: p.Sigaction = undefined;
+    p.sigaction(p.SIG.TERM, &signal_action, &previous_term);
+    p.sigaction(p.SIG.INT, &signal_action, &previous_int);
+    graceful_shutdown_previous_signals = .{
+        .term = previous_term,
+        .int = previous_int,
+    };
+    graceful_shutdown_consumers = 1;
+    return true;
+}
+
+pub fn unregisterGracefulShutdownConsumer() void {
+    if (comptime builtin.is_test or builtin.os.tag == .windows) return;
+
+    const io_ = io();
+    graceful_shutdown_signal_mu.lockUncancelable(io_);
+    defer graceful_shutdown_signal_mu.unlock(io_);
+    if (graceful_shutdown_consumers == 0) return;
+    graceful_shutdown_consumers -= 1;
+    if (graceful_shutdown_consumers != 0) return;
+
+    if (graceful_shutdown_previous_signals) |previous| {
+        const p = std.posix;
+        p.sigaction(p.SIG.TERM, &previous.term, null);
+        p.sigaction(p.SIG.INT, &previous.int, null);
+        graceful_shutdown_previous_signals = null;
+    }
+    graceful_shutdown_requested.store(false, .monotonic);
+    drainGracefulShutdownWakePipe();
+}
+
 /// This represents the global process state. There should only
 /// be one of these at any given moment. This is extracted into a dedicated
 /// struct because it is reused by main and the static C lib.
@@ -444,3 +574,22 @@ pub const ResourceLimits = struct {
         if (self.nofile) |lim| internal_os.restoreMaxFiles(lim);
     }
 };
+
+test "graceful shutdown request flag is one-shot" {
+    const testing = std.testing;
+
+    resetGracefulShutdownRequestForTest();
+    try testing.expect(!consumeGracefulShutdownRequest());
+
+    requestGracefulShutdown();
+    try testing.expect(consumeGracefulShutdownRequest());
+    try testing.expect(!consumeGracefulShutdownRequest());
+}
+
+test "graceful shutdown signal installation requires a consumer and wake pipe" {
+    const testing = std.testing;
+
+    try testing.expect(!gracefulShutdownHandlersShouldBeInstalled(0, true));
+    try testing.expect(!gracefulShutdownHandlersShouldBeInstalled(1, false));
+    try testing.expect(gracefulShutdownHandlersShouldBeInstalled(1, true));
+}

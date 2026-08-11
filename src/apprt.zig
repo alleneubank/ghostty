@@ -56,4 +56,8 @@ test {
     _ = runtime;
     _ = action;
     _ = structs;
+    // Collect embedded helper tests (termination budget, C API surface_uuid)
+    // even when the selected app runtime is none/gtk. Embedded is only the
+    // lib runtime otherwise, and the lib artifact has no test step.
+    _ = @import("apprt/embedded.zig");
 }

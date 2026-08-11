@@ -12,7 +12,7 @@ const Surface = @import("class/surface.zig").Surface;
 surface: *Surface,
 
 pub fn deinit(self: *Self) void {
-    _ = self;
+    self.surface.deinitCore();
 }
 
 /// Returns the GObject surface for this apprt surface. This is a function

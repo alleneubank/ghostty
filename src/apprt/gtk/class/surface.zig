@@ -1940,10 +1940,23 @@ pub const Surface = extern struct {
         );
     }
 
-    fn finalize(self: *Self) callconv(.c) void {
+    pub fn deinitCore(self: *Self) void {
         const alloc = Application.default().allocator();
         const priv = self.private();
         if (priv.core_surface) |v| {
+            // Clear ownership before teardown so later GObject finalization is
+            // idempotent when Core App shutdown already drained this surface.
+            priv.core_surface = null;
+
+            v.deinit();
+            alloc.destroy(v);
+        }
+    }
+
+    fn finalize(self: *Self) callconv(.c) void {
+        const alloc = Application.default().allocator();
+        const priv = self.private();
+        if (priv.core_surface != null) {
             // Remove ourselves from the list of known surfaces in the app.
             // We do this before deinit in case a callback triggers
             // searching for this surface.
@@ -1953,11 +1966,7 @@ pub const Surface = extern struct {
             // the dispose call because the inspector widget relies on this
             // behavior with a weakRef to properly deactivate.
 
-            // Deinit the surface
-            v.deinit();
-            alloc.destroy(v);
-
-            priv.core_surface = null;
+            self.deinitCore();
         }
         if (priv.mouse_hover_url) |v| {
             glib.free(@ptrCast(@constCast(v)));
@@ -3553,6 +3562,7 @@ pub const Surface = extern struct {
             app.core(),
             app.rt(),
             &priv.rt_surface,
+            .{},
         ) catch |err| {
             log.warn("failed to initialize surface err={}", .{err});
             return error.SurfaceError;

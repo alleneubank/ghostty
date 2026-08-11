@@ -284,6 +284,14 @@ const HeaderInitError = error{
     ScrollbackLimitOverflow,
 };
 
+fn primaryOnlyModes(value: terminal_modes.ModePacked) terminal_modes.ModePacked {
+    var result = value;
+    result.alt_screen_legacy = false;
+    result.alt_screen = false;
+    result.alt_screen_save_cursor_clear_enter = false;
+    return result;
+}
+
 /// Errors possible while encoding a TERMINAL payload.
 const PayloadEncodeError = std.Io.Writer.Error ||
     ValidationError ||
@@ -359,7 +367,11 @@ pub const Header = struct {
     max_scrollback_rows: ?u64,
 
     /// Capture the terminal-wide native state represented by this header.
-    fn init(terminal: *const Terminal) HeaderInitError!Header {
+    fn init(
+        terminal: *const Terminal,
+        include_alternate: bool,
+        primary_restore: bool,
+    ) HeaderInitError!Header {
         const primary = terminal.screens.get(.primary).?;
 
         return .{
@@ -368,15 +380,28 @@ pub const Header = struct {
             .rows = terminal.rows,
             .width_px = terminal.width_px,
             .height_px = terminal.height_px,
-            .scrolling_region_top = terminal.scrolling_region.top,
-            .scrolling_region_bottom = terminal.scrolling_region.bottom,
-            .scrolling_region_left = terminal.scrolling_region.left,
-            .scrolling_region_right = terminal.scrolling_region.right,
+            // A primary-only restore resumes a shell, not the transient
+            // viewport chosen by an alternate-screen application. Restore a
+            // canonical full-terminal region so DEC 47/1047/1049 state
+            // cannot leak into the relaunched primary session.
+            .scrolling_region_top = if (!primary_restore) terminal.scrolling_region.top else 0,
+            .scrolling_region_bottom = if (!primary_restore)
+                terminal.scrolling_region.bottom
+            else
+                terminal.rows - 1,
+            .scrolling_region_left = if (!primary_restore) terminal.scrolling_region.left else 0,
+            .scrolling_region_right = if (!primary_restore)
+                terminal.scrolling_region.right
+            else
+                terminal.cols - 1,
 
             // Status display, screen routing, and character context.
             .status_display = terminal.status_display,
-            .active_screen_key = terminal.screens.active_key,
-            .screen_count = if (terminal.screens.get(.alternate) == null)
+            .active_screen_key = if (!primary_restore)
+                terminal.screens.active_key
+            else
+                .primary,
+            .screen_count = if (!include_alternate or terminal.screens.get(.alternate) == null)
                 1
             else
                 2,
@@ -401,9 +426,18 @@ pub const Header = struct {
             .password_input = terminal.flags.password_input,
 
             // Runtime, saved, and reset mode sets.
-            .current_modes = terminal.modes.values,
-            .saved_modes = terminal.modes.saved,
-            .default_modes = terminal.modes.default,
+            .current_modes = if (!primary_restore)
+                terminal.modes.values
+            else
+                primaryOnlyModes(terminal.modes.values),
+            .saved_modes = if (!primary_restore)
+                terminal.modes.saved
+            else
+                primaryOnlyModes(terminal.modes.saved),
+            .default_modes = if (!primary_restore)
+                terminal.modes.default
+            else
+                primaryOnlyModes(terminal.modes.default),
 
             // Terminal-wide dynamic color state.
             .background = terminal.colors.background,
@@ -915,7 +949,30 @@ pub fn encode(
     terminal: *const Terminal,
     destination: *record.Writer,
 ) EncodeError!void {
-    const header = try Header.init(terminal);
+    try encodeWithOptions(terminal, destination, true, false);
+}
+
+/// Encode terminal-wide state for persisted restore while retaining the
+/// visible alternate screen as content to flatten into primary scrollback.
+///
+/// The restored runtime still starts on a canonical primary shell, but the
+/// alternate screen must be declared so its captured frame can be decoded.
+pub fn encodePrimaryWithAlternate(
+    terminal: *const Terminal,
+    destination: *record.Writer,
+) EncodeError!void {
+    const include_alternate = terminal.screens.active_key == .alternate and
+        terminal.screens.get(.alternate) != null;
+    try encodeWithOptions(terminal, destination, include_alternate, true);
+}
+
+fn encodeWithOptions(
+    terminal: *const Terminal,
+    destination: *record.Writer,
+    include_alternate: bool,
+    primary_restore: bool,
+) EncodeError!void {
+    const header = try Header.init(terminal, include_alternate, primary_restore);
 
     const payload = destination.begin(.terminal);
     errdefer destination.cancel();

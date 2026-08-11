@@ -10,6 +10,11 @@ const terminal = @import("../terminal/main.zig");
 const Config = @import("../config.zig").Config;
 const MessageData = @import("../datastruct/main.zig").MessageData;
 
+/// Maximum time an IO-side producer may wait for App mailbox capacity. The
+/// main thread can be synchronously preparing termination and therefore cannot
+/// be relied on to drain the queue.
+pub const message_queue_wait_ns: u64 = 10 * std.time.ns_per_ms;
+
 /// The message types that can be sent to a single surface.
 pub const Message = union(enum) {
     /// Represents a write request. Magic number comes from the max size
@@ -129,6 +134,14 @@ pub const Message = union(enum) {
             .none => void,
         };
     };
+
+    pub fn deinit(self: Message) void {
+        switch (self) {
+            .clipboard_write => |write| write.req.deinit(),
+            .pwd_change => |write| write.deinit(),
+            else => {},
+        }
+    }
 };
 
 /// A surface mailbox.

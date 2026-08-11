@@ -10,6 +10,10 @@ class AppDelegate: NSObject,
                     NSApplicationDelegate,
                     UNUserNotificationCenterDelegate,
                     GhosttyAppDelegate {
+    private static let terminateSurfaceGraceMs: UInt32 = 100
+    /// Shared monotonic budget for all surface termination preparation.
+    private static let terminateSharedBudgetMs: UInt32 = 500
+
     // The application logger. We should probably move this at some point to a dedicated
     // class/struct but for now it lives here! 🤷‍♂️
     static let logger = Logger(
@@ -112,6 +116,7 @@ class AppDelegate: NSObject,
 
     /// The current state of the quick terminal.
     private var quickTerminalControllerState: QuickTerminalState = .uninitialized
+    private var hasPreparedSurfacesForTermination: Bool = false
 
     /// Whether the quick terminal has already been initialized.
     var quickControllerInitialized: Bool {
@@ -318,6 +323,14 @@ class AppDelegate: NSObject,
             }
 
             ghostty_app_set_color_scheme(app, scheme)
+
+            // Surface trees track their own conditional theme state. Push the
+            // current system scheme into every live controller so restored
+            // windows don't depend on later focus/visibility churn to update.
+            TerminalController.all.forEach { $0.updateColorSchemeForSurfaceTree() }
+            if case .initialized(let quickController) = self.quickTerminalControllerState {
+                quickController.updateColorSchemeForSurfaceTree()
+            }
         }
 
         // Setup our menu
@@ -348,6 +361,9 @@ class AppDelegate: NSObject,
                 NSApp.arrangeInFront(nil)
             }
         }
+
+        // Stale session cleanup is now handled by the Zig core via
+        // time-based mtime checks — no Swift-side coordination needed.
     }
 
     func applicationDidHide(_ notification: Notification) {
@@ -379,14 +395,21 @@ class AppDelegate: NSObject,
         return derivedConfig.shouldQuitAfterLastWindowClosed
     }
 
+    @MainActor
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        func terminateNow() -> NSApplication.TerminateReply {
+            prepareSurfacesForTermination()
+            return .terminateNow
+        }
+
         let windows = NSApplication.shared.windows
-        if windows.isEmpty { return .terminateNow }
+        if windows.isEmpty { return terminateNow() }
 
         // If we've already accepted to install an update, then we don't need to
         // confirm quit. The user is already expecting the update to happen.
+        // Still run prepareSurfacesForTermination so scrollback is flushed.
         if updateController.shouldTerminateWithoutWarning {
-            return .terminateNow
+            return terminateNow()
         }
 
         // If the user is shutting down, restarting, or logging out, we don't confirm quit.
@@ -399,7 +422,7 @@ class AppDelegate: NSObject,
             if let why = event.attributeDescriptor(forKeyword: keyword) {
                 switch why.typeCodeValue {
                 case kAEShutDown, kAERestart, kAEReallyLogOut:
-                    return .terminateNow
+                    return terminateNow()
 
                 default:
                     break
@@ -408,16 +431,35 @@ class AppDelegate: NSObject,
         }
 
         // If our app says we don't need to confirm, we can exit now.
-        if !ghostty.needsConfirmQuit { return .terminateNow }
+        if !ghostty.needsConfirmQuit { return terminateNow() }
 
         return terminate()
     }
 
+    @MainActor
     func applicationWillTerminate(_ notification: Notification) {
+        // Last-chance safety net for signal-driven and windowless termination.
+        prepareSurfacesForTermination()
+
         // We have no notifications we want to persist after death,
         // so remove them all now. In the future we may want to be
         // more selective and only remove surface-targeted notifications.
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+    }
+
+    @MainActor
+    private func prepareSurfacesForTermination() {
+        if hasPreparedSurfacesForTermination { return }
+        hasPreparedSurfacesForTermination = true
+
+        if !ghostty.prepareForQuit(
+            graceMs: Self.terminateSurfaceGraceMs,
+            timeoutMs: Self.terminateSharedBudgetMs
+        ) {
+            Self.logger.warning(
+                "app termination preparation incomplete timeout_ms=\(Self.terminateSharedBudgetMs)"
+            )
+        }
     }
 
     /// This is called when the application is already open and someone double-clicks the icon
@@ -1309,17 +1351,19 @@ extension AppDelegate: NSMenuItemValidation {
 // MARK: - Termination Flow
 
 extension AppDelegate {
+    @MainActor
     func terminate() -> NSApplication.TerminateReply {
         let controllersNeedConfirmation = NSApplication.shared.windows
             .compactMap { $0.windowController as? BaseTerminalController }
             .filter { !$0.windowCanBeClosedWithoutConfirmation() }
 
         guard !controllersNeedConfirmation.isEmpty else {
+            prepareSurfacesForTermination()
             return .terminateNow
         }
 
         if controllersNeedConfirmation.count == 1 {
-            Task {
+            Task { @MainActor in
                 let response = await controllersNeedConfirmation[0].confirmCloseAsync(
                     messageText: "Quit Ghostty?",
                     informativeText: "The terminal still has a running process. If you quit, the process will be killed.",
@@ -1327,6 +1371,7 @@ extension AppDelegate {
                 )
 
                 if [.OK, .alertFirstButtonReturn].contains(response) {
+                    prepareSurfacesForTermination()
                     await NSApp.reply(toApplicationShouldTerminate: true)
                 } else {
                     await NSApp.reply(toApplicationShouldTerminate: false)
@@ -1348,6 +1393,7 @@ extension AppDelegate {
                 reviewWindows(controllersNeedConfirmation)
                 return .terminateLater
             case .alertSecondButtonReturn:
+                prepareSurfacesForTermination()
                 return .terminateNow
             default:
                 return .terminateCancel
@@ -1355,8 +1401,9 @@ extension AppDelegate {
         }
     }
 
+    @MainActor
     private func reviewWindows(_ controllers: [BaseTerminalController]) {
-        Task {
+        Task { @MainActor in
             for controller in controllers {
                 let response = await controller.confirmCloseAsync(
                     messageText: "Quit Ghostty?",
@@ -1374,6 +1421,7 @@ extension AppDelegate {
                     return
                 }
             }
+            prepareSurfacesForTermination()
             await NSApp.reply(toApplicationShouldTerminate: true)
         }
     }

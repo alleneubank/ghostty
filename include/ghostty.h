@@ -476,6 +476,7 @@ typedef struct {
   float font_size;
   const char* working_directory;
   const char* command;
+  const char* surface_uuid;
   ghostty_env_var_s* env_vars;
   size_t env_var_count;
   const char* initial_input;
@@ -1112,6 +1113,21 @@ GHOSTTY_API ghostty_app_t ghostty_app_new(const ghostty_runtime_config_s*,
                                              ghostty_config_t);
 GHOSTTY_API void ghostty_app_free(ghostty_app_t);
 GHOSTTY_API void ghostty_app_tick(ghostty_app_t);
+/// Explicitly enable graceful SIGTERM/SIGINT handling for this app and return
+/// the self-pipe read end, or -1 if unavailable. Hosts that do not call this
+/// retain their prior process signal behavior. The caller must poll/watch the
+/// fd and call ghostty_app_tick when readable.
+GHOSTTY_API int ghostty_app_graceful_shutdown_wake_fd(ghostty_app_t);
+/// Queue IO-side termination preparation for every active surface, then wait
+/// for completion against one shared monotonic timeout. Must be called from
+/// the app/main thread, which owns the surface registry. Returns false if any
+/// preparation fails or exceeds the shared budget.
+///
+/// macOS apprts should call this from application termination handlers with
+/// timeout_ms <= 1500 so the Zig core enforces the shutdown bound.
+GHOSTTY_API bool ghostty_app_prepare_for_quit(ghostty_app_t,
+                                              uint32_t grace_ms,
+                                              uint32_t timeout_ms);
 GHOSTTY_API void* ghostty_app_userdata(ghostty_app_t);
 GHOSTTY_API void ghostty_app_set_focus(ghostty_app_t, bool);
 GHOSTTY_API bool ghostty_app_key(ghostty_app_t, ghostty_input_key_s);
