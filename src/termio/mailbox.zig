@@ -12,7 +12,8 @@ const log = std.log.scoped(.io_writer);
 /// Typically used by a multi-threaded application. The capacity is
 /// hardcoded to a value that empirically has made sense for Ghostty usage
 /// but I'm open to changing it with good arguments.
-const Queue = BlockingQueue(termio.Message, 64);
+const queue_capacity = 64;
+const Queue = BlockingQueue(termio.Message, queue_capacity);
 
 /// The location to where write-related messages are sent.
 pub const Mailbox = union(enum) {
@@ -97,6 +98,23 @@ pub const Mailbox = union(enum) {
         }
     }
 
+    /// Attempt to send without waiting for queue capacity. This consumes
+    /// `msg` whether it succeeds or fails and wakes the consumer on failure so
+    /// an already-full queue can make progress.
+    pub fn sendNonBlocking(self: *Mailbox, msg: termio.Message) bool {
+        switch (self.*) {
+            .spsc => |*mb| {
+                if (mb.queue.push(global.io(), msg, .{ .instant = {} }) > 0)
+                    return true;
+
+                mb.wakeup.notify() catch |err|
+                    log.warn("failed to wake full writer mailbox err={}", .{err});
+                msg.deinit();
+                return false;
+            },
+        }
+    }
+
     /// Notify that there are new messages. This may be a noop depending
     /// on the writer type.
     pub fn notify(self: *Mailbox) void {
@@ -107,3 +125,19 @@ pub const Mailbox = union(enum) {
         }
     }
 };
+
+test "nonblocking send refuses a full termio mailbox" {
+    const testing = std.testing;
+
+    var mailbox = try Mailbox.initSPSC(testing.allocator);
+    defer mailbox.deinit(testing.allocator);
+
+    for (0..queue_capacity) |_| {
+        try testing.expect(mailbox.sendNonBlocking(.{
+            .persisted_scrollback_dirty = .{},
+        }));
+    }
+    try testing.expect(!mailbox.sendNonBlocking(.{
+        .prepare_termination = .{ .request_id = 1, .grace_ms = 100 },
+    }));
+}

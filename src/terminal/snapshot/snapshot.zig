@@ -103,6 +103,10 @@ pub const DecodeOptions = struct {
     /// Largest non-ground continuation the decoder may allocate and return.
     /// Set this to zero when only ground-state snapshots are acceptable.
     max_continuation_bytes: usize,
+
+    /// Request one reflow on the first resize after hydration. Product-owned
+    /// restore paths may opt in; generic snapshots retain their old behavior.
+    reflow_on_next_resize: bool = false,
 };
 
 /// One decoded Terminal and the bytes needed to resume its Stream.
@@ -325,6 +329,7 @@ pub const Decoder = struct {
                     null
                 else
                     explicit_lines,
+                .reflow_on_next_resize = options.reflow_on_next_resize,
             };
         };
 

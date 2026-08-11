@@ -116,7 +116,14 @@ const TerminalRow = terminal_page.Row;
 const TerminalStyle = terminal_style.Style;
 const TerminalStyleId = terminal_style.Id;
 
-const PayloadEncodeError = hyperlink.EncodeError || grid.EncodeError;
+const log = std.log.scoped(.snapshot_page);
+
+const PayloadEncodeError = hyperlink.EncodeError || grid.EncodeError || error{
+    /// `styles.count()` / `hyperlink_set.count()` disagreed with the live
+    /// iterator. Publishing that PAGE would desynchronize table framing and
+    /// surface as `error.InvalidRowCellCount` on restore.
+    TableCountMismatch,
+};
 
 const PayloadDecodeError = std.Io.Reader.Error ||
     Header.CapacityError ||
@@ -314,12 +321,29 @@ pub fn discard(source: *std.Io.Reader) DiscardError!void {
 }
 
 /// Encode a PAGE payload directly from a native page.
+fn liveEntryCount(iterator: anytype) usize {
+    var n: usize = 0;
+    var it = iterator;
+    while (it.next()) |_| n += 1;
+    return n;
+}
+
 fn encodePayload(
     page: *const TerminalPage,
     writer: *std.Io.Writer,
 ) PayloadEncodeError!void {
-    // Write header
-    try Header.init(page).encode(writer);
+    const header = Header.init(page);
+    const style_live = liveEntryCount(page.styles.iterator(page.memory));
+    const hyperlink_live = liveEntryCount(page.hyperlink_set.iterator(page.memory));
+    if (header.style_count != style_live or header.hyperlink_count != hyperlink_live) {
+        log.warn(
+            "snapshot page reject reason=table-count-mismatch style_header={} style_live={} hyperlink_header={} hyperlink_live={}",
+            .{ header.style_count, style_live, header.hyperlink_count, hyperlink_live },
+        );
+        return error.TableCountMismatch;
+    }
+
+    try header.encode(writer);
 
     // Sparse styles
     var style_it = page.styles.iterator(page.memory);
@@ -935,6 +959,40 @@ test "framed PAGE rejects incomplete wide cells transactionally" {
         );
         try testing.expectEqualStrings("prefix", destination.written());
     }
+}
+
+test "snapshot PAGE encode rejects Header table counts that disagree with live iterators" {
+    const testing = std.testing;
+
+    var page = try TerminalPage.init(.{
+        .cols = 2,
+        .rows = 1,
+        .styles = 8,
+        .hyperlink_bytes = 128,
+        .grapheme_bytes = 64,
+        .string_bytes = 64,
+    });
+    defer page.deinit();
+
+    const style_id = try page.styles.add(page.memory, .{
+        .flags = .{ .bold = true },
+    });
+    const cell = page.getRowAndCell(0, 0);
+    cell.cell.style_id = style_id;
+    cell.row.styled = true;
+    try testing.expectEqual(@as(usize, 1), page.styles.count());
+
+    // Stale living-count is the Header vs iterator disagreement encode owns.
+    page.styles.living += 1;
+    try testing.expectEqual(@as(usize, 2), page.styles.count());
+    try testing.expectEqual(@as(usize, 1), liveEntryCount(page.styles.iterator(page.memory)));
+
+    var destination: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer destination.deinit();
+    var stream: record.Writer = .init(testing.allocator, &destination.writer);
+    defer stream.deinit();
+    try testing.expectError(error.TableCountMismatch, encode(&page, &stream));
+    try testing.expectEqual(@as(usize, 0), destination.written().len);
 }
 
 test "framed PAGE rejects a different record tag" {

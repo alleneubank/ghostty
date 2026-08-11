@@ -232,9 +232,11 @@ extension Ghostty {
         init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil) {
             self.markedText = NSMutableAttributedString()
 
+            let appConfig = (NSApplication.shared.delegate as? AppDelegate)?.ghostty.config
+
             // Our initial config always is our application wide config.
-            if let appDelegate = NSApplication.shared.delegate as? AppDelegate {
-                self.derivedConfig = DerivedConfig(appDelegate.ghostty.config)
+            if let appConfig {
+                self.derivedConfig = DerivedConfig(appConfig)
             } else {
                 self.derivedConfig = DerivedConfig()
             }
@@ -385,7 +387,15 @@ extension Ghostty {
 
             // Setup our surface. This will also initialize all the terminal IO.
             let surface_cfg = baseConfig ?? SurfaceConfiguration()
-            let surface = surface_cfg.withCValue(view: self) { surface_cfg_c in
+            let persistedSessionUUID = Self.persistedScrollbackSessionUUID(
+                id: id,
+                windowSaveState: appConfig?.windowSaveState ?? "never",
+                command: surface_cfg.command
+            )
+            let surface = surface_cfg.withCValue(
+                view: self,
+                persistedSessionUUID: persistedSessionUUID
+            ) { surface_cfg_c in
                 ghostty_surface_new(app, &surface_cfg_c)
             }
             guard let surface = surface else {
@@ -394,11 +404,30 @@ extension Ghostty {
             }
             self.surfaceModel = Ghostty.Surface(cSurface: surface)
 
+            let initialAppearance = if let appConfig {
+                NSAppearance.ghosttyEffectiveAppearance(for: appConfig)
+            } else {
+                NSApplication.shared.effectiveAppearance
+            }
+            ghostty_surface_set_color_scheme(surface, initialAppearance.ghosttyColorScheme)
+
             // Setup our tracking area so we get mouse moved events
             updateTrackingAreas()
 
             // The UTTypes that can be dragged onto this view.
             registerForDraggedTypes(Array(Self.dropTypes))
+        }
+
+        /// Return an identity only when AppKit can restore the same surface.
+        /// One-shot UUIDs would create transcript stores no future surface can claim.
+        static func persistedScrollbackSessionUUID(
+            id: UUID,
+            windowSaveState: String,
+            command: String?
+        ) -> UUID? {
+            guard windowSaveState != "never" else { return nil }
+            guard command?.isEmpty != false else { return nil }
+            return id
         }
 
         required init?(coder: NSCoder) {
@@ -1875,13 +1904,25 @@ extension Ghostty {
             }
 
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            let uuid = UUID(uuidString: try container.decode(String.self, forKey: .uuid))
+            let uuidString = try container.decode(String.self, forKey: .uuid)
+            guard let uuid = UUID(uuidString: uuidString) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .uuid,
+                    in: container,
+                    debugDescription: "invalid surface UUID"
+                )
+            }
             var config = Ghostty.SurfaceConfiguration()
             config.workingDirectory = try container.decode(String?.self, forKey: .pwd)
             let savedTitle = try container.decodeIfPresent(String.self, forKey: .title)
             let isUserSetTitle = try container.decodeIfPresent(Bool.self, forKey: .isUserSetTitle) ?? false
 
+            AppDelegate.logger.info(
+                "surface restore preparing uuid=\(uuid.uuidString, privacy: .public)"
+            )
+
             self.init(app, baseConfig: config, uuid: uuid)
+            AppDelegate.logger.info("surface restore completed uuid=\(self.id.uuidString, privacy: .public)")
 
             // Restore the saved title after initialization
             if let title = savedTitle {

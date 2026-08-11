@@ -65,6 +65,14 @@ last_notification_digest: u64 = 0,
 /// to the app-level config and as a default for new surfaces.
 config_conditional_state: configpkg.ConditionalState,
 
+/// True only when this App successfully installed the process-wide graceful
+/// signal bridge and therefore owes one consumer release at teardown.
+graceful_shutdown_consumer_registered: bool,
+
+/// True while the authoritative registry is being drained. Runtime surface
+/// callbacks may still call `deleteSurface`, but must not start new app work.
+tearing_down: bool,
+
 /// Set to false once we've created at least one surface. This
 /// never goes true again. This can be used by surfaces to determine
 /// if they are the first surface.
@@ -126,12 +134,45 @@ pub fn init(
         .mailbox = .{},
         .font_grid_set = font_grid_set,
         .config_conditional_state = .{},
+        .graceful_shutdown_consumer_registered = false,
+        .tearing_down = false,
     };
 }
 
+fn drainSurfaceRegistry(comptime SurfaceType: type, surfaces: anytype) void {
+    while (surfaces.pop()) |surface| {
+        const typed: *SurfaceType = surface;
+        typed.deinit();
+    }
+}
+
+fn drainOwnedMailbox(mailbox: *Mailbox.Queue) void {
+    while (mailbox.pop(global.io())) |message| message.deinit();
+}
+
+fn drainSurfaceState(
+    comptime SurfaceType: type,
+    surfaces: anytype,
+    mailbox: *Mailbox.Queue,
+) void {
+    drainOwnedMailbox(mailbox);
+    drainSurfaceRegistry(SurfaceType, surfaces);
+    // Joining a surface can process already-buffered terminal bytes and
+    // enqueue one last ownership-bearing notification. Producers are gone
+    // after the join, so this second bounded drain closes the queue lifetime.
+    drainOwnedMailbox(mailbox);
+}
+
 pub fn deinit(self: *App) void {
-    // Clean up all our surfaces
-    for (self.surfaces.items) |surface| surface.deinit();
+    if (self.graceful_shutdown_consumer_registered) {
+        global.unregisterGracefulShutdownConsumer();
+        self.graceful_shutdown_consumer_registered = false;
+    }
+    // Remove registry ownership before invoking runtime callbacks. Embedded
+    // surfaces may redundantly unregister; GTK's wrapper intentionally does
+    // not. Progress therefore cannot depend on callback mutation.
+    self.tearing_down = true;
+    drainSurfaceState(apprt.Surface, &self.surfaces, &self.mailbox);
     self.surfaces.deinit(self.alloc);
 
     // Clean up our font group cache
@@ -140,6 +181,16 @@ pub fn deinit(self: *App) void {
     // should gracefully close all surfaces.
     assert(self.font_grid_set.count() == 0);
     self.font_grid_set.deinit();
+}
+
+/// Opt this App into process-wide graceful TERM/INT handling. Embedded hosts
+/// that do not install a wake-fd watcher retain their prior signal behavior.
+pub fn enableGracefulShutdownWake(self: *App) c_int {
+    if (!self.graceful_shutdown_consumer_registered) {
+        self.graceful_shutdown_consumer_registered = global.registerGracefulShutdownConsumer();
+    }
+    if (!self.graceful_shutdown_consumer_registered) return -1;
+    return @intCast(global.gracefulShutdownWakeReadFd());
 }
 
 pub fn destroy(self: *App) void {
@@ -154,8 +205,41 @@ pub fn destroy(self: *App) void {
 /// events. This should be called by the application runtime on every loop
 /// tick.
 pub fn tick(self: *App, rt_app: *apprt.App) !void {
+    if (global.consumeGracefulShutdownRequest()) {
+        log.info("graceful shutdown requested by signal", .{});
+        try self.performAction(rt_app, .quit);
+        return;
+    }
+
+    try self.drainPendingSurfaceState();
+
     // Drain our mailbox
     try self.drainMailbox(rt_app);
+}
+
+fn drainPendingSurfaceState(self: *App) !void {
+    var index: usize = 0;
+    while (index < self.surfaces.items.len) {
+        const rt_surface = self.surfaces.items[index];
+        const surface = rt_surface.core();
+
+        if (surface.takePendingPasswordInput()) |password_input| {
+            try surface.handleMessage(.{ .password_input = password_input });
+
+            // Runtime handling may synchronously remove the surface. Do not
+            // touch the core pointer again after that removal.
+            if (index >= self.surfaces.items.len or self.surfaces.items[index] != rt_surface)
+                continue;
+        }
+
+        if (surface.takePendingChildExit()) |info|
+            try surface.handleMessage(.{ .child_exited = info });
+
+        // Runtime handling may synchronously remove the surface. Advance only
+        // if the same registry entry is still present at this index.
+        if (index < self.surfaces.items.len and self.surfaces.items[index] == rt_surface)
+            index += 1;
+    }
 }
 
 /// Update the configuration associated with the app. This can only be
@@ -234,7 +318,7 @@ pub fn deleteSurface(self: *App, rt_surface: *apprt.Surface) void {
 
     // If we have no surfaces, we can start the quit timer. It is up to the
     // apprt to determine if this is necessary.
-    if (self.surfaces.items.len == 0) _ = rt_surface.rtApp().performAction(
+    if (!self.tearing_down and self.surfaces.items.len == 0) _ = rt_surface.rtApp().performAction(
         .app,
         .quit_timer,
         .start,
@@ -533,6 +617,8 @@ fn surfaceMessage(self: *App, surface: *Surface, msg: apprt.surface.Message) !vo
     // a simple linear search here.
     if (self.hasSurface(surface)) {
         try surface.handleMessage(msg);
+    } else {
+        msg.deinit();
     }
 
     // Window was not found, it probably quit before we handled the message.
@@ -603,6 +689,13 @@ pub const Message = union(enum) {
         /// Open the config in a new window using $EDITOR or $VISUAL
         new_window,
     };
+
+    fn deinit(self: Message) void {
+        switch (self) {
+            .surface_message => |value| value.message.deinit(),
+            else => {},
+        }
+    }
 };
 
 /// Mailbox is the way that other threads send the app thread messages.
@@ -651,3 +744,67 @@ pub const Wasm = if (!builtin.target.isWasm()) struct {} else struct {
     //     }
     // }
 };
+
+test "surface registry drain progresses without callback removal" {
+    const FakeSurface = struct {
+        deinit_count: *usize,
+
+        fn deinit(self: *@This()) void {
+            self.deinit_count.* += 1;
+        }
+    };
+
+    var deinit_count: usize = 0;
+    var first: FakeSurface = .{ .deinit_count = &deinit_count };
+    var second: FakeSurface = .{ .deinit_count = &deinit_count };
+    var surfaces: std.ArrayListUnmanaged(*FakeSurface) = .empty;
+    defer surfaces.deinit(std.testing.allocator);
+    try surfaces.append(std.testing.allocator, &first);
+    try surfaces.append(std.testing.allocator, &second);
+
+    drainSurfaceRegistry(FakeSurface, &surfaces);
+    try std.testing.expectEqual(@as(usize, 0), surfaces.items.len);
+    try std.testing.expectEqual(@as(usize, 2), deinit_count);
+}
+
+test "surface teardown drains owned messages produced while joining" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var mailbox: Mailbox.Queue = .{};
+    const payload = try alloc.alloc(u8, apprt.surface.Message.WriteReq.Small.Max + 1);
+    const queued_message: Message = .{
+        .surface_message = .{
+            .surface = @ptrFromInt(@alignOf(Surface)),
+            .message = .{
+                .pwd_change = .{
+                    .alloc = .{
+                        .alloc = alloc,
+                        .data = payload,
+                    },
+                },
+            },
+        },
+    };
+
+    const FakeSurface = struct {
+        mailbox: *Mailbox.Queue,
+        message: Message,
+
+        fn deinit(self: *@This()) void {
+            const queued = self.mailbox.push(global.io(), self.message, .instant);
+            std.debug.assert(queued != 0);
+        }
+    };
+
+    var surface: FakeSurface = .{
+        .mailbox = &mailbox,
+        .message = queued_message,
+    };
+    var surfaces: std.ArrayListUnmanaged(*FakeSurface) = .empty;
+    defer surfaces.deinit(alloc);
+    try surfaces.append(alloc, &surface);
+
+    drainSurfaceState(FakeSurface, &surfaces, &mailbox);
+    try testing.expect(mailbox.pop(global.io()) == null);
+}

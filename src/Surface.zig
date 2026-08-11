@@ -41,6 +41,63 @@ const ProcessInfo = @import("pty.zig").ProcessInfo;
 
 const log = std.log.scoped(.surface);
 
+const PendingChildExit = struct {
+    ready: std.atomic.Value(bool) = .init(false),
+    info: apprt.surface.Message.ChildExited = .{ .exit_code = 0, .runtime_ms = 0 },
+
+    fn publish(self: *PendingChildExit, info: apprt.surface.Message.ChildExited) void {
+        assert(!self.ready.load(.acquire));
+        self.info = info;
+        self.ready.store(true, .release);
+    }
+
+    fn take(self: *PendingChildExit) ?apprt.surface.Message.ChildExited {
+        if (!self.ready.swap(false, .acquire)) return null;
+        return self.info;
+    }
+};
+
+/// Coalesces terminal mode changes without depending on App mailbox capacity.
+/// A single IO producer publishes the latest value and the app thread consumes
+/// it before normal mailbox traffic, so a password prompt cannot strand its
+/// balancing secure-input transition behind a full queue.
+const PendingPasswordInput = struct {
+    state: std.atomic.Value(u8) = .init(0),
+
+    fn publish(self: *PendingPasswordInput, password_input: bool) void {
+        self.state.store(if (password_input) 2 else 1, .release);
+    }
+
+    fn take(self: *PendingPasswordInput) ?bool {
+        return switch (self.state.swap(0, .acquire)) {
+            0 => null,
+            1 => false,
+            2 => true,
+            else => unreachable,
+        };
+    }
+};
+
+test "child exit lifecycle survives a full app mailbox" {
+    var pending: PendingChildExit = .{};
+    pending.publish(.{ .exit_code = 23, .runtime_ms = 42 });
+    const info = pending.take().?;
+    try std.testing.expectEqual(@as(u32, 23), info.exit_code);
+    try std.testing.expectEqual(@as(u64, 42), info.runtime_ms);
+    try std.testing.expectEqual(
+        @as(?apprt.surface.Message.ChildExited, null),
+        pending.take(),
+    );
+}
+
+test "password input lifecycle coalesces the latest state" {
+    var pending: PendingPasswordInput = .{};
+    pending.publish(true);
+    pending.publish(false);
+    try std.testing.expectEqual(@as(?bool, false), pending.take());
+    try std.testing.expectEqual(@as(?bool, null), pending.take());
+}
+
 // The renderer implementation to use.
 const Renderer = rendererpkg.Renderer;
 
@@ -149,6 +206,16 @@ config_conditional_state: configpkg.ConditionalState,
 /// This is set to true if our IO thread notifies us our child exited.
 /// This is used to determine if we need to confirm, hold open, etc.
 child_exited: bool = false,
+
+/// Coalesced lifecycle delivery when the bounded App mailbox is full. The IO
+/// thread joins before Surface storage is released, so this slot has the same
+/// lifetime as its sole producer.
+pending_child_exit: PendingChildExit = .{},
+
+/// Coalesced password-input delivery when the bounded App mailbox is full.
+/// The IO thread joins before Surface storage is released, so this slot has
+/// the same lifetime as its sole producer.
+pending_password_input: PendingPasswordInput = .{},
 
 /// We maintain our focus state and assume we're focused by default.
 /// If we're not initially focused then apprts can call focusCallback
@@ -471,6 +538,11 @@ pub fn init(
     app: *App,
     rt_app: *apprt.runtime.App,
     rt_surface: *apprt.runtime.Surface,
+    opts: struct {
+        /// Stable session identifier for persisted scrollback, provided
+        /// directly by the apprt layer (e.g. the surface UUID on macOS).
+        session_id: ?[]const u8 = null,
+    },
 ) !void {
     // Apply our conditional state. If we fail to apply the conditional state
     // then we log and attempt to move forward with the old config.
@@ -489,6 +561,14 @@ pub fn init(
         // don't need to dupe memory here because termio will derive
         // it. We preserve this so directory inheritance works.
         c.@"working-directory" = config_original.@"working-directory";
+
+        // Preserve env vars set programmatically by the apprt layer
+        // (e.g. TERM_SESSION_ID for child process correlation). These
+        // are not config file directives so they are not captured in the
+        // replay steps that changeConditionalState rebuilds from.
+        // Note: scrollback session identity is passed directly via the
+        // opts.session_id parameter and does not depend on this.
+        c.env = config_original.env;
         break :config c;
     } else config_original;
 
@@ -685,6 +765,7 @@ pub fn init(
             .renderer_wakeup = render_thread.wakeup,
             .renderer_mailbox = render_thread.mailbox,
             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
+            .session_id = opts.session_id,
         });
     }
     // Outside the block, IO has now taken ownership of our temporary state
@@ -851,6 +932,31 @@ pub fn deinit(self: *Surface) void {
 /// close process, which should ultimately deinitialize this surface.
 pub fn close(self: *Surface) void {
     self.rt_surface.close(self.needsConfirmQuit());
+}
+
+pub fn beginPrepareForQuit(self: *Surface, grace_ms: u32) bool {
+    return self.io.beginPrepareForQuit(grace_ms);
+}
+
+pub fn deferChildExit(self: *Surface, info: apprt.surface.Message.ChildExited) void {
+    self.pending_child_exit.publish(info);
+}
+
+pub fn takePendingChildExit(self: *Surface) ?apprt.surface.Message.ChildExited {
+    return self.pending_child_exit.take();
+}
+
+pub fn deferPasswordInput(self: *Surface, password_input: bool) void {
+    self.pending_password_input.publish(password_input);
+    if (comptime @hasDecl(apprt.App, "wakeup")) self.rt_app.wakeup();
+}
+
+pub fn takePendingPasswordInput(self: *Surface) ?bool {
+    return self.pending_password_input.take();
+}
+
+pub fn waitPrepareForQuit(self: *Surface, timeout_ns: u64) termio.Termio.TerminationResult {
+    return self.io.waitPrepareForQuit(timeout_ns);
 }
 
 /// Returns a mailbox that can be used to send messages to this surface.
@@ -3345,6 +3451,8 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
     // If our focus state is unchanged we do nothing else.
     if (self.focused == focused) return;
     self.focused = focused;
+
+    if (!focused) _ = self.io.schedulePersistedScrollbackLifecycleFlush();
 
     // Notify our render thread of the new state
     _ = self.renderer_thread.mailbox.push(global.io(), .{

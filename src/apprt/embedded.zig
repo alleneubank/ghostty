@@ -16,16 +16,159 @@ const input = @import("../input.zig");
 const internal_os = @import("../os/main.zig");
 const renderer = @import("../renderer.zig");
 const terminal = @import("../terminal/main.zig");
+const termio = @import("../termio.zig");
 const CoreApp = @import("../App.zig");
 const CoreInspector = @import("../inspector/main.zig").Inspector;
 const CoreSurface = @import("../Surface.zig");
 const configpkg = @import("../config.zig");
 const Config = configpkg.Config;
 const String = @import("../main_c.zig").String;
+const persisted_scrollback = @import("../termio/persisted_scrollback.zig");
+const globalpkg = @import("../global.zig");
+const xev = globalpkg.xev;
 
 const log = std.log.scoped(.embedded_window);
 
 pub const resourcesDir = internal_os.resourcesDir;
+
+/// Hourly cleanup owns its loop independently from App so a slow or blocked
+/// filesystem operation can never extend app/surface teardown. App releases
+/// its reference after requesting stop; the detached worker destroys this
+/// state when it eventually observes that request and exits.
+const StaleSessionCleanup = struct {
+    alloc: Allocator,
+    refs: std.atomic.Value(usize) = .init(1),
+    io_impl: std.Io.Threaded,
+    loop: xev.Loop,
+    stop: xev.Async,
+    stop_c: xev.Completion = .{},
+    timer: xev.Timer,
+    timer_c: xev.Completion = .{},
+    retention_seconds: std.atomic.Value(i64),
+
+    fn create(alloc: Allocator, retention_seconds: i64) !*StaleSessionCleanup {
+        const self = try alloc.create(StaleSessionCleanup);
+        errdefer alloc.destroy(self);
+
+        var io_impl: std.Io.Threaded = .init(alloc, .{});
+        errdefer io_impl.deinit();
+
+        var loop = try xev.Loop.init(.{});
+        errdefer loop.deinit();
+        var stop = try xev.Async.init();
+        errdefer stop.deinit();
+        var timer = try xev.Timer.init();
+        errdefer timer.deinit();
+
+        self.* = .{
+            .alloc = alloc,
+            .io_impl = io_impl,
+            .loop = loop,
+            .stop = stop,
+            .timer = timer,
+            .retention_seconds = .init(retention_seconds),
+        };
+        self.retain();
+        const thread = std.Thread.spawn(.{}, threadMain, .{self}) catch |err| {
+            self.release();
+            return err;
+        };
+        thread.setName(globalpkg.io(), "session-gc") catch {};
+        thread.detach();
+        return self;
+    }
+
+    fn retain(self: *StaleSessionCleanup) void {
+        const previous = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(previous > 0);
+    }
+
+    fn release(self: *StaleSessionCleanup) void {
+        const previous = self.refs.fetchSub(1, .acq_rel);
+        std.debug.assert(previous > 0);
+        if (previous != 1) return;
+        self.timer.deinit();
+        self.stop.deinit();
+        self.loop.deinit();
+        self.io_impl.deinit();
+        self.alloc.destroy(self);
+    }
+
+    fn requestStop(self: *StaleSessionCleanup) void {
+        self.stop.notify() catch |err| {
+            log.warn("error notifying stale session cleanup thread to stop err={}", .{err});
+        };
+    }
+
+    fn threadMain(self: *StaleSessionCleanup) void {
+        defer self.release();
+        self.run("startup");
+        self.stop.wait(&self.loop, &self.stop_c, StaleSessionCleanup, self, stopCallback);
+        self.timer.run(
+            &self.loop,
+            &self.timer_c,
+            persisted_scrollback.stale_session_cleanup_interval_ms,
+            StaleSessionCleanup,
+            self,
+            timerCallback,
+        );
+        self.loop.run(.until_done) catch |err| {
+            log.warn("stale session cleanup loop failed err={}", .{err});
+        };
+    }
+
+    fn run(self: *StaleSessionCleanup, reason: []const u8) void {
+        log.debug("stale session cleanup reason={s}", .{reason});
+        _ = persisted_scrollback.cleanupRegisteredStaleSessionsGuardedWithIo(
+            self.io_impl.io(),
+            self.alloc,
+            self.retention_seconds.load(.acquire),
+        ) catch |err| {
+            log.warn("stale session cleanup failed reason={s} err={}", .{ reason, err });
+        };
+    }
+
+    fn stopCallback(
+        self_: ?*StaleSessionCleanup,
+        loop: *xev.Loop,
+        _: *xev.Completion,
+        r: xev.Async.WaitError!void,
+    ) xev.CallbackAction {
+        _ = r catch |err| {
+            log.warn("error during stale session cleanup stop err={}", .{err});
+            return .disarm;
+        };
+        _ = self_ orelse return .disarm;
+        loop.stop();
+        return .disarm;
+    }
+
+    fn timerCallback(
+        self_: ?*StaleSessionCleanup,
+        loop: *xev.Loop,
+        completion: *xev.Completion,
+        r: xev.Timer.RunError!void,
+    ) xev.CallbackAction {
+        _ = r catch |err| switch (err) {
+            error.Canceled => return .disarm,
+            else => {
+                log.warn("error during stale session cleanup timer err={}", .{err});
+                return .disarm;
+            },
+        };
+        const self = self_ orelse return .disarm;
+        self.run("hourly");
+        self.timer.run(
+            loop,
+            completion,
+            persisted_scrollback.stale_session_cleanup_interval_ms,
+            StaleSessionCleanup,
+            self,
+            timerCallback,
+        );
+        return .disarm;
+    }
+};
 
 pub const App = struct {
     /// Because we only expect the embedding API to be used in embedded
@@ -138,13 +281,13 @@ pub const App = struct {
 
     core_app: *CoreApp,
     opts: Options,
-
     /// The keyboard layout keymap. This is lazily initialized on first
     /// use because creating it requires talking to the text input
     /// system (TIS on macOS), and the first such call in a process is
     /// slow (multiple milliseconds). It is only needed once keyboard
     /// events start flowing, at which point the system is warm.
     keymap: ?input.Keymap,
+    stale_session_cleanup: ?*StaleSessionCleanup,
 
     /// The configuration for the app. This is owned by this structure.
     config: Config,
@@ -160,15 +303,31 @@ pub const App = struct {
         var config_clone = try config.clone(alloc);
         errdefer config_clone.deinit();
 
+        const stale_session_cleanup = try StaleSessionCleanup.create(
+            std.heap.c_allocator,
+            persisted_scrollback.retentionSecondsFromDays(
+                config.@"scrollback-persist-retention-days",
+            ),
+        );
+        errdefer {
+            stale_session_cleanup.requestStop();
+            stale_session_cleanup.release();
+        }
         self.* = .{
             .core_app = core_app,
             .config = config_clone,
             .opts = opts,
             .keymap = null,
+            .stale_session_cleanup = stale_session_cleanup,
         };
     }
 
     pub fn terminate(self: *App) void {
+        if (self.stale_session_cleanup) |cleanup| {
+            cleanup.requestStop();
+            cleanup.release();
+            self.stale_session_cleanup = null;
+        }
         if (self.keymap) |*v| v.deinit();
         self.config.deinit();
     }
@@ -347,6 +506,13 @@ pub const App = struct {
                 // For app updates, we update our core config. We need to
                 // clone it because the caller owns the param.
                 .app => if (value.config.clone(self.core_app.alloc)) |config| {
+                    if (self.stale_session_cleanup) |cleanup|
+                        cleanup.retention_seconds.store(
+                            persisted_scrollback.retentionSecondsFromDays(
+                                config.@"scrollback-persist-retention-days",
+                            ),
+                            .release,
+                        );
                     self.config.deinit();
                     self.config = config;
                 } else |err| {
@@ -436,6 +602,17 @@ pub const PlatformTag = enum(c_int) {
     ios = 2,
 };
 
+fn persistedSessionIdForSurface(
+    platform_tag: c_int,
+    surface_uuid: ?[*:0]const u8,
+) ?[]const u8 {
+    const tag = std.enums.fromInt(PlatformTag, platform_tag) orelse return null;
+    if (tag != .macos) return null;
+    const c_uuid = surface_uuid orelse return null;
+    const uuid = std.mem.sliceTo(c_uuid, 0);
+    return if (persisted_scrollback.isValidSessionId(uuid)) uuid else null;
+}
+
 pub const EnvVar = extern struct {
     /// The name of the environment variable.
     key: [*:0]const u8,
@@ -487,6 +664,9 @@ pub const Surface = struct {
         /// future once we have a concrete use case.
         command: ?[*:0]const u8 = null,
 
+        /// Stable UUID associated with this surface.
+        surface_uuid: ?[*:0]const u8 = null,
+
         /// Extra environment variables to set for the surface.
         env_vars: ?[*]EnvVar = null,
         env_var_count: usize = 0,
@@ -514,10 +694,6 @@ pub const Surface = struct {
             .size = .{ .width = 800, .height = 600 },
             .cursor_pos = .{ .x = -1, .y = -1 },
         };
-
-        // Add ourselves to the list of surfaces on the app.
-        try app.core_app.addSurface(self);
-        errdefer app.core_app.deleteSurface(self);
 
         // Shallow copy the config so that we can modify it.
         var config = try apprt.surface.newConfig(app.core_app, &app.config, opts.context);
@@ -587,6 +763,23 @@ pub const Surface = struct {
             }
         }
 
+        // A stable TERM_SESSION_ID allows shell-level tooling to correlate
+        // state across restarts.
+        if (opts.surface_uuid) |c_uuid| {
+            const alloc = config.arenaAlloc();
+            const uuid = std.mem.sliceTo(c_uuid, 0);
+            if (uuid.len > 0) {
+                try config.env.map.put(
+                    alloc,
+                    try alloc.dupeZ(u8, "TERM_SESSION_ID"),
+                    try alloc.dupeZ(u8, uuid),
+                );
+            }
+        }
+
+        // Scrollback manifest path is now derived from surface_uuid in the
+        // Zig core (persisted_scrollback.manifestPath). No env var needed.
+
         // If we have an initial input then we set it.
         if (opts.initial_input) |c_input| {
             const alloc = config.arenaAlloc();
@@ -612,6 +805,14 @@ pub const Surface = struct {
             config.@"wait-after-command" = true;
         }
 
+        // Extract session ID before passing to core surface. This avoids
+        // routing the scrollback session identity through the config env map.
+        // Path-segment validation: surface_uuid becomes a directory name.
+        const session_id = persistedSessionIdForSurface(
+            opts.platform_tag,
+            opts.surface_uuid,
+        );
+
         // Initialize our surface right away. We're given a view that is
         // ready to use.
         try self.core_surface.init(
@@ -620,6 +821,7 @@ pub const Surface = struct {
             app.core_app,
             app,
             self,
+            .{ .session_id = session_id },
         );
         errdefer self.core_surface.deinit();
 
@@ -629,20 +831,27 @@ pub const Surface = struct {
             font_size.points = opts.font_size;
             try self.core_surface.setFontSize(font_size);
         }
+
+        // Publish only after every fallible initialization step completes.
+        // App-wide lifecycle operations may dereference every listed surface.
+        try app.core_app.addSurface(self);
     }
 
     pub fn deinit(self: *Surface) void {
         // Shut down our inspector
         self.freeInspector();
 
-        // Free our title
-        if (self.title) |v| self.app.core_app.alloc.free(v);
-
-        // Remove ourselves from the list of known surfaces in the app.
+        // Remove the surface before stopping its core so app-wide termination
+        // cannot retain this raw pointer while Termio is being deinitialized.
+        // The session registry keeps the directory protected until the final
+        // flush and unregister complete.
         self.app.core_app.deleteSurface(self);
 
-        // Clean up our core surface so that all the rendering and IO stop.
+        // Stop IO and complete the final persist flush.
         self.core_surface.deinit();
+
+        // Free our title
+        if (self.title) |v| self.app.core_app.alloc.free(v);
     }
 
     /// Initialize the inspector instance. A surface can only have one
@@ -1468,7 +1677,112 @@ pub const Inspector = struct {
     }
 };
 
+const PrepareAllResult = struct {
+    requested: usize = 0,
+    completed: usize = 0,
+    failed: usize = 0,
+    timed_out: usize = 0,
+};
+
+fn instantSinceSafeNs(later: std.Io.Timestamp, earlier: std.Io.Timestamp) u64 {
+    if (later.nanoseconds < earlier.nanoseconds) return 0;
+    return @intCast(earlier.durationTo(later).toNanoseconds());
+}
+
+fn prepareAllSurfacesBounded(
+    comptime SurfacePtr: type,
+    comptime Context: type,
+    surfaces: []const SurfacePtr,
+    grace_ms: u32,
+    timeout_ms: u32,
+    context: *Context,
+    begin: *const fn (*Context, SurfacePtr, u32) bool,
+    wait: *const fn (*Context, SurfacePtr, u64) termio.Termio.TerminationResult,
+) PrepareAllResult {
+    const total_budget_ns: u64 = @as(u64, timeout_ms) * std.time.ns_per_ms;
+    var result: PrepareAllResult = .{};
+    const io = if (builtin.is_test) std.testing.io else globalpkg.io();
+    const start = std.Io.Timestamp.now(io, .awake);
+
+    // Queue every IO-side request before waiting. A slow first surface must
+    // not prevent detached/undo-retained siblings from starting their bounded
+    // pre-shutdown checkpoint and grace period.
+    for (surfaces) |surface| {
+        if (!begin(context, surface, grace_ms)) {
+            log.warn("app termination request enqueue rejected", .{});
+        }
+        result.requested += 1;
+    }
+
+    for (surfaces, 0..) |surface, i| {
+        const now = std.Io.Timestamp.now(io, .awake);
+        const elapsed_ns = instantSinceSafeNs(now, start);
+        if (elapsed_ns >= total_budget_ns) {
+            result.timed_out += surfaces.len - i;
+            log.warn("app termination budget exhausted timed_out_count={}", .{result.timed_out});
+            return result;
+        }
+
+        const remaining_ns = total_budget_ns - elapsed_ns;
+        switch (wait(context, surface, remaining_ns)) {
+            .flushed => result.completed += 1,
+            .flush_failed => result.failed += 1,
+            .timed_out, .pending => result.timed_out += 1,
+        }
+    }
+
+    return result;
+}
+
+const PrepareAllContext = struct {};
+
+fn prepareAllBegin(
+    _: *PrepareAllContext,
+    surface: *apprt.Surface,
+    grace_ms: u32,
+) bool {
+    return surface.core().beginPrepareForQuit(grace_ms);
+}
+
+fn prepareAllWait(
+    _: *PrepareAllContext,
+    surface: *apprt.Surface,
+    timeout_ns: u64,
+) termio.Termio.TerminationResult {
+    return surface.core().waitPrepareForQuit(timeout_ns);
+}
+
 // C API
+fn destroyAppOwnedState(
+    state: anytype,
+    comptime destroy_core: anytype,
+    comptime terminate_runtime: anytype,
+    comptime destroy_wrapper: anytype,
+) void {
+    // Core surfaces call back through the runtime wrapper during deinit, so
+    // destroy them before releasing either the runtime state or its storage.
+    destroy_core(state);
+    terminate_runtime(state);
+    destroy_wrapper(state);
+}
+
+const EmbeddedAppOwnedState = struct {
+    wrapper: *App,
+    core: *CoreApp,
+};
+
+fn destroyEmbeddedCore(state: *EmbeddedAppOwnedState) void {
+    state.core.destroy();
+}
+
+fn terminateEmbeddedRuntime(state: *EmbeddedAppOwnedState) void {
+    state.wrapper.terminate();
+}
+
+fn destroyEmbeddedWrapper(state: *EmbeddedAppOwnedState) void {
+    global.alloc().destroy(state.wrapper);
+}
+
 pub const CAPI = struct {
     /// This is the same as Surface.KeyEvent but this is the raw C API version.
     const KeyEvent = extern struct {
@@ -1689,10 +2003,37 @@ pub const CAPI = struct {
 
     /// Tick the event loop. This should be called whenever the "wakeup"
     /// callback is invoked for the runtime.
+    /// Explicitly opt this app into graceful signals and return the wake fd.
+    export fn ghostty_app_graceful_shutdown_wake_fd(v: *App) c_int {
+        return v.core_app.enableGracefulShutdownWake();
+    }
+
     export fn ghostty_app_tick(v: *App) void {
         v.core_app.tick(v) catch |err| {
             log.err("error app tick err={}", .{err});
         };
+    }
+
+    export fn ghostty_app_prepare_for_quit(
+        v: *App,
+        grace_ms: u32,
+        timeout_ms: u32,
+    ) bool {
+        // App and surface list ownership are main-thread-only. The call is
+        // synchronous on that thread, so list membership cannot change while
+        // IO-side requests are queued and awaited.
+        var context: PrepareAllContext = .{};
+        const result = prepareAllSurfacesBounded(
+            *apprt.Surface,
+            PrepareAllContext,
+            v.core_app.surfaces.items,
+            grace_ms,
+            timeout_ms,
+            &context,
+            prepareAllBegin,
+            prepareAllWait,
+        );
+        return result.failed == 0 and result.timed_out == 0;
     }
 
     /// Return the userdata associated with the app.
@@ -1701,10 +2042,16 @@ pub const CAPI = struct {
     }
 
     export fn ghostty_app_free(v: *App) void {
-        const core_app = v.core_app;
-        v.terminate();
-        global.alloc().destroy(v);
-        core_app.destroy();
+        var state: EmbeddedAppOwnedState = .{
+            .wrapper = v,
+            .core = v.core_app,
+        };
+        destroyAppOwnedState(
+            &state,
+            destroyEmbeddedCore,
+            terminateEmbeddedRuntime,
+            destroyEmbeddedWrapper,
+        );
     }
 
     /// Update the focused state of the app.
@@ -2503,3 +2850,167 @@ pub const CAPI = struct {
         }
     };
 };
+
+test "ghostty.h surface config has surface_uuid for session identity" {
+    const testing = std.testing;
+    const c = @import("ghostty.h");
+
+    // The core derives the manifest path from surface_uuid using XDG
+    // state conventions. No separate manifest path field is needed.
+    try testing.expect(@hasField(c.ghostty_surface_config_s, "surface_uuid"));
+    try testing.expect(@hasDecl(c, "ghostty_app_prepare_for_quit"));
+    try testing.expect(!@hasDecl(c, "ghostty_surface_export_snapshot"));
+}
+
+test "persisted session identity is macOS only" {
+    const uuid: [*:0]const u8 = "surface-uuid";
+    try std.testing.expectEqualStrings(
+        "surface-uuid",
+        persistedSessionIdForSurface(@intFromEnum(PlatformTag.macos), uuid).?,
+    );
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        persistedSessionIdForSurface(@intFromEnum(PlatformTag.ios), uuid),
+    );
+}
+
+test "app wrapper outlives core surface teardown" {
+    const FakeState = struct {
+        wrapper_destroyed: bool = false,
+        core_observed_destroyed_wrapper: bool = false,
+
+        fn destroyCore(self: *@This()) void {
+            self.core_observed_destroyed_wrapper = self.wrapper_destroyed;
+        }
+
+        fn terminateRuntime(_: *@This()) void {}
+
+        fn destroyWrapper(self: *@This()) void {
+            self.wrapper_destroyed = true;
+        }
+    };
+
+    var state: FakeState = .{};
+    destroyAppOwnedState(
+        &state,
+        FakeState.destroyCore,
+        FakeState.terminateRuntime,
+        FakeState.destroyWrapper,
+    );
+    try std.testing.expect(!state.core_observed_destroyed_wrapper);
+    try std.testing.expect(state.wrapper_destroyed);
+}
+
+const PrepareAllTestSurface = struct {
+    requested: bool = false,
+    waited: bool = false,
+    enqueue_succeeds: bool = true,
+};
+
+const PrepareAllTestContext = struct {
+    request_count: usize = 0,
+    all_requested_before_wait: bool = true,
+    delay_first_request: bool = false,
+};
+
+fn prepareAllTestBegin(
+    context: *PrepareAllTestContext,
+    surface: *PrepareAllTestSurface,
+    _: u32,
+) bool {
+    if (context.delay_first_request and context.request_count == 0)
+        std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
+    surface.requested = true;
+    context.request_count += 1;
+    return surface.enqueue_succeeds;
+}
+
+fn prepareAllTestWait(
+    context: *PrepareAllTestContext,
+    surface: *PrepareAllTestSurface,
+    _: u64,
+) termio.Termio.TerminationResult {
+    if (context.request_count != 3) context.all_requested_before_wait = false;
+    surface.waited = true;
+    if (!surface.enqueue_succeeds) return .timed_out;
+    std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
+    return .flushed;
+}
+
+test "app termination requests every surface before waiting on shared budget" {
+    const testing = std.testing;
+
+    var surfaces: [3]PrepareAllTestSurface = .{ .{}, .{}, .{} };
+    const surface_ptrs = [_]*PrepareAllTestSurface{ &surfaces[0], &surfaces[1], &surfaces[2] };
+    var context: PrepareAllTestContext = .{};
+
+    const timeout_ms: u32 = 5;
+    const result = prepareAllSurfacesBounded(
+        *PrepareAllTestSurface,
+        PrepareAllTestContext,
+        surface_ptrs[0..],
+        100,
+        timeout_ms,
+        &context,
+        prepareAllTestBegin,
+        prepareAllTestWait,
+    );
+
+    try testing.expectEqual(@as(usize, 3), result.requested);
+    try testing.expect(context.all_requested_before_wait);
+    try testing.expect(surfaces[0].waited);
+    try testing.expect(surfaces[1].requested);
+    try testing.expect(surfaces[2].requested);
+}
+
+test "app termination queueing consumes the shared budget" {
+    const testing = std.testing;
+
+    var surfaces: [2]PrepareAllTestSurface = .{ .{}, .{} };
+    const surface_ptrs = [_]*PrepareAllTestSurface{ &surfaces[0], &surfaces[1] };
+    var context: PrepareAllTestContext = .{ .delay_first_request = true };
+
+    const result = prepareAllSurfacesBounded(
+        *PrepareAllTestSurface,
+        PrepareAllTestContext,
+        surface_ptrs[0..],
+        100,
+        5,
+        &context,
+        prepareAllTestBegin,
+        prepareAllTestWait,
+    );
+
+    try testing.expectEqual(@as(usize, 2), result.requested);
+    try testing.expectEqual(@as(usize, 2), result.timed_out);
+    try testing.expect(!surfaces[0].waited);
+    try testing.expect(!surfaces[1].waited);
+}
+
+test "app termination continues after an enqueue rejection" {
+    const testing = std.testing;
+
+    var surfaces: [2]PrepareAllTestSurface = .{
+        .{ .enqueue_succeeds = false },
+        .{},
+    };
+    const surface_ptrs = [_]*PrepareAllTestSurface{ &surfaces[0], &surfaces[1] };
+    var context: PrepareAllTestContext = .{};
+
+    const result = prepareAllSurfacesBounded(
+        *PrepareAllTestSurface,
+        PrepareAllTestContext,
+        surface_ptrs[0..],
+        100,
+        100,
+        &context,
+        prepareAllTestBegin,
+        prepareAllTestWait,
+    );
+
+    try testing.expectEqual(@as(usize, 2), result.requested);
+    try testing.expectEqual(@as(usize, 1), result.completed);
+    try testing.expectEqual(@as(usize, 1), result.timed_out);
+    try testing.expect(surfaces[1].requested);
+    try testing.expect(surfaces[1].waited);
+}

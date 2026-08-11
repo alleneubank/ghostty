@@ -16,6 +16,41 @@ const posix = std.posix;
 
 const log = std.log.scoped(.io_handler);
 
+const WindowTitleUpdate = struct {
+    terminal: []const u8,
+    surface: []const u8,
+};
+
+fn windowTitleUpdate(
+    title: []const u8,
+    pwd: ?[]const u8,
+    surface_capacity: usize,
+) WindowTitleUpdate {
+    const effective_title = if (title.len > 0)
+        title
+    else if (pwd) |value|
+        if (value.len < surface_capacity) value else ""
+    else
+        "";
+    return .{
+        .terminal = title,
+        .surface = effective_title,
+    };
+}
+
+fn pushSurfaceMessageWith(
+    mailbox: anytype,
+    msg: apprt.surface.Message,
+    mutex: anytype,
+    comptime unlock: anytype,
+    comptime lock: anytype,
+) bool {
+    if (mailbox.push(msg, .{ .instant = {} }) > 0) return true;
+    unlock(mutex);
+    defer lock(mutex);
+    return mailbox.push(msg, .{ .ns = apprt.surface.message_queue_wait_ns }) > 0;
+}
+
 /// This is used as the handler for the terminal.Stream type. This is
 /// stateful and is expected to live for the entire lifetime of the terminal.
 /// It is NOT VALID to stop a stream handler, create a new one, and use that
@@ -131,12 +166,24 @@ pub const StreamHandler = struct {
         self: *StreamHandler,
         msg: apprt.surface.Message,
     ) void {
-        // See messageWriter which has similar logic and explains why
-        // we may have to do this.
-        if (self.surface_mailbox.push(msg, .{ .instant = {} }) == 0) {
-            self.renderer_state.mutex.unlock(global.io());
-            defer self.renderer_state.mutex.lockUncancelable(global.io());
-            _ = self.surface_mailbox.push(msg, .{ .forever = {} });
+        const MutexOps = struct {
+            fn unlock(mutex: *std.Io.Mutex) void {
+                mutex.unlock(global.io());
+            }
+
+            fn lock(mutex: *std.Io.Mutex) void {
+                mutex.lockUncancelable(global.io());
+            }
+        };
+        if (!pushSurfaceMessageWith(
+            &self.surface_mailbox,
+            msg,
+            self.renderer_state.mutex,
+            MutexOps.unlock,
+            MutexOps.lock,
+        )) {
+            msg.deinit();
+            log.warn("dropping surface notification because app mailbox remained full", .{});
         }
     }
 
@@ -947,33 +994,17 @@ pub const StreamHandler = struct {
             return;
         }
 
-        // Set the title on the terminal state. We ignore any errors since
-        // we can continue to operate just fine without it.
-        self.terminal.setTitle(title) catch |err| {
-            log.warn("error setting title in terminal state: {}", .{err});
-        };
-
-        @memcpy(buf[0..title.len], title);
-        buf[title.len] = 0;
-
         // Special handling for the empty title. We treat the empty title
         // as resetting to as if we never saw a title. Other terminals
         // behave this way too (e.g. iTerm2).
-        if (title.len == 0) {
-            // If we have a pwd then we set the title as the pwd else
-            // we just set it to blank.
-            if (self.terminal.getPwd()) |pwd| pwd: {
-                if (pwd.len >= buf.len) break :pwd;
-                @memcpy(buf[0..pwd.len], pwd);
-                buf[pwd.len] = 0;
-            }
+        const update = windowTitleUpdate(title, self.terminal.getPwd(), buf.len);
 
-            self.surfaceMessageWriter(.{ .set_title = buf });
-            self.seen_title = false;
-            return;
-        }
-
-        self.seen_title = true;
+        self.terminal.setTitle(update.terminal) catch |err| {
+            log.warn("error setting title in terminal state: {}", .{err});
+        };
+        @memcpy(buf[0..update.surface.len], update.surface);
+        buf[update.surface.len] = 0;
+        self.seen_title = title.len > 0;
         self.surfaceMessageWriter(.{ .set_title = buf });
     }
 
@@ -1967,4 +1998,53 @@ test "kitty clipboard write: oversized text replies EFBIG" {
     // Teardown leaves no transaction that could be committed and
     // forwarded to the macOS clipboard path.
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+test "surface message fallback has a finite mailbox wait" {
+    const FakeMailbox = struct {
+        attempt: usize = 0,
+        waited_forever: bool = false,
+        waited_bounded: bool = false,
+
+        fn push(self: *@This(), _: apprt.surface.Message, timeout: anytype) u32 {
+            self.attempt += 1;
+            self.waited_forever = self.waited_forever or @hasField(@TypeOf(timeout), "forever");
+            self.waited_bounded = self.waited_bounded or @hasField(@TypeOf(timeout), "ns");
+            return 0;
+        }
+    };
+    const FakeMutex = struct {
+        unlock_count: usize = 0,
+        lock_count: usize = 0,
+
+        fn unlock(self: *@This()) void {
+            self.unlock_count += 1;
+        }
+
+        fn lock(self: *@This()) void {
+            self.lock_count += 1;
+        }
+    };
+
+    var mailbox: FakeMailbox = .{};
+    var mutex: FakeMutex = .{};
+    try std.testing.expect(!pushSurfaceMessageWith(
+        &mailbox,
+        .ring_bell,
+        &mutex,
+        FakeMutex.unlock,
+        FakeMutex.lock,
+    ));
+    try std.testing.expectEqual(@as(usize, 2), mailbox.attempt);
+    try std.testing.expect(mailbox.waited_bounded);
+    try std.testing.expect(!mailbox.waited_forever);
+    try std.testing.expectEqual(@as(usize, 1), mutex.unlock_count);
+    try std.testing.expectEqual(@as(usize, 1), mutex.lock_count);
+}
+
+test "empty window title keeps protocol state empty while displaying pwd" {
+    const update = windowTitleUpdate("", "file:///tmp/project", 256);
+
+    try std.testing.expectEqualStrings("", update.terminal);
+    try std.testing.expectEqualStrings("file:///tmp/project", update.surface);
 }

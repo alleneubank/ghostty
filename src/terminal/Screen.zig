@@ -49,6 +49,14 @@ pages: PageList,
 /// we can always have an active screen.
 no_scrollback: bool = false,
 
+/// Set by snapshot hydration when the screen has been restored from
+/// disk. The first resize after restore must reflow regardless of the
+/// caller's reflow argument — Terminal.resize hardcodes reflow=false
+/// for the alternate screen because a live TUI owns its layout, but a
+/// restored alt screen has no live process to redraw, so cells past
+/// the new width would be lost. Cleared after one resize.
+reflow_on_next_resize: bool = false,
+
 /// The current cursor position
 cursor: Cursor,
 
@@ -269,6 +277,9 @@ pub const Options = struct {
     /// area. Null is unlimited. The effective limit permits at least one
     /// standard page and only complete historical pages are pruned.
     max_scrollback_lines: ?usize = null,
+
+    /// Request one reflow on the first resize after snapshot hydration.
+    reflow_on_next_resize: bool = false,
 
     /// The total storage limit for Kitty images in bytes for this
     /// screen. Kitty image storage is per-screen.
@@ -2104,7 +2115,7 @@ pub inline fn resize(
     try self.pages.resize(.{
         .rows = opts.rows,
         .cols = opts.cols,
-        .reflow = opts.reflow,
+        .reflow = opts.reflow or self.reflow_on_next_resize,
         .cursor = .{
             .x = self.cursor.x,
             .y = self.cursor.y,
@@ -2222,6 +2233,11 @@ pub inline fn resize(
             page.hyperlink_set.release(page.memory, cursor_hyperlink_id);
         }
     }
+
+    // Snapshot hydration requests reflow only for the first successful
+    // resize. Consume that request here so direct Screen.resize callers obey
+    // the same one-shot contract as Terminal.resize.
+    self.reflow_on_next_resize = false;
 }
 
 fn clearPromptForRedraw(

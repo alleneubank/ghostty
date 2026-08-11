@@ -38,6 +38,12 @@ extension Ghostty {
             }
         }
 
+        #if os(macOS)
+        /// Watches the Zig graceful-shutdown self-pipe so SIGTERM/SIGINT wake
+        /// an idle runloop and `ghostty_app_tick` observes the request.
+        private var gracefulShutdownWakeSource: DispatchSourceRead?
+        #endif
+
         /// True if we need to confirm before quitting.
         var needsConfirmQuit: Bool {
             guard let app = app else { return false }
@@ -86,8 +92,26 @@ extension Ghostty {
                 return
             }
             self.app = app
+
+#if os(macOS)
+            let initialAppearance = NSAppearance.ghosttyEffectiveAppearance(for: self.config)
+            ghostty_app_set_color_scheme(app, initialAppearance.ghosttyColorScheme)
+#endif
+
             // Set our initial focus state
             ghostty_app_set_focus(app, NSApp.isActive)
+
+            // Wake app tick when SIGTERM/SIGINT write the self-pipe so idle
+            // sessions still exit through the normal quit path (REQ-SNAPSHOT-016).
+            let wakeFd = ghostty_app_graceful_shutdown_wake_fd(app)
+            if wakeFd >= 0 {
+                let source = DispatchSource.makeReadSource(fileDescriptor: wakeFd, queue: .main)
+                source.setEventHandler { [weak self] in
+                    self?.appTick()
+                }
+                source.resume()
+                self.gracefulShutdownWakeSource = source
+            }
 
             let center = NotificationCenter.default
             center.addObserver(
@@ -109,9 +133,13 @@ extension Ghostty {
         }
 
         deinit {
+#if os(macOS)
+            gracefulShutdownWakeSource?.cancel()
+            gracefulShutdownWakeSource = nil
+            NotificationCenter.default.removeObserver(self)
+#endif
             // This will force the didSet callbacks to run which free.
             self.app = nil
-            NotificationCenter.default.removeObserver(self)
         }
 
         // MARK: App Operations
@@ -119,6 +147,11 @@ extension Ghostty {
         func appTick() {
             guard let app = self.app else { return }
             ghostty_app_tick(app)
+        }
+
+        func prepareForQuit(graceMs: UInt32, timeoutMs: UInt32) -> Bool {
+            guard let app = self.app else { return true }
+            return ghostty_app_prepare_for_quit(app, graceMs, timeoutMs)
         }
 
         private static func openConfig(_ app: ghostty_app_t) {

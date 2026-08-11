@@ -284,6 +284,58 @@ pub fn encode(
     }
 }
 
+/// Append every row from a captured screen to another screen as ordinary
+/// scrollback content.
+///
+/// This is the persisted-session restore operation for alternate-screen
+/// frames. It deliberately copies native rows, including styles, graphemes,
+/// hyperlinks, semantic flags, and background-only cells, instead of replaying
+/// text through VT. The source and destination must have the same width.
+pub fn append(
+    destination: *TerminalScreen,
+    source: *const TerminalScreen,
+) Allocator.Error!void {
+    std.debug.assert(destination.pages.cols == source.pages.cols);
+
+    var source_node = source.pages.pages.first;
+    while (source_node) |node| : (source_node = node.next) {
+        var preserved = try node.pagePreservingState(source.alloc);
+        defer preserved.deinit();
+        const source_page = preserved.page();
+        const source_rows = source_page.rows.ptr(source_page.memory.ptr)[0..source_page.size.rows];
+
+        for (source_rows) |*source_row| {
+            _ = try destination.pages.grow();
+            const destination_node = destination.pages.pages.last.?;
+            const destination_page = destination_node.page();
+            const destination_y = destination_page.size.rows - 1;
+            const final_node = destination.clonePartialRowGrowCapacity(
+                destination_node,
+                destination_y,
+                @constCast(source_page),
+                source_row,
+                0,
+                destination.pages.cols,
+            );
+            final_node.page().rows.ptr(final_node.page().memory.ptr)[destination_y].dirty = true;
+        }
+    }
+
+    // PageList deliberately retains enough physical capacity for the active
+    // area even when scrollback is disabled. Remove the rows displaced by the
+    // flattening so this operation cannot manufacture hidden scrollback.
+    if (destination.no_scrollback) destination.eraseHistory(null);
+
+    // The flattened frame is the content the restored shell should initially
+    // show. Resume at the bottom of that frame so the first shell output
+    // continues naturally after it instead of overwriting it from the stale
+    // pre-append cursor position. This also keeps the viewport anchored to
+    // the visible suffix across the startup resize.
+    destination.cursorReload();
+    destination.cursorAbsolute(0, destination.pages.rows - 1);
+    destination.cursorResetWrap();
+}
+
 /// Errors possible while restoring a SCREEN and its declared PAGE sequence.
 pub const DecodeError = PayloadDecodeError ||
     page.DecodeError ||
@@ -433,6 +485,7 @@ pub fn decode(
             .pages = pages,
             .no_scrollback = key == .alternate or
                 options.max_scrollback_bytes == 0,
+            .reflow_on_next_resize = options.reflow_on_next_resize,
             .cursor = cursor,
             .saved_cursor = if (saved_cursor) |value|
                 value.terminal(options.cols, options.rows)
@@ -1831,6 +1884,63 @@ test "framed native SCREEN and PAGE sequence" {
         written.cell.semantic_content,
     );
     try std.testing.expectError(error.EndOfStream, restore_source.takeByte());
+}
+
+test "decoded SCREEN reflows once on its first resize" {
+    var screen = try TerminalScreen.init(
+        std.testing.io,
+        std.testing.allocator,
+        .{
+            .cols = 5,
+            .rows = 3,
+            .max_scrollback_bytes = 1,
+        },
+    );
+    defer screen.deinit();
+    try screen.testWriteString("1ABCD");
+
+    var destination: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer destination.deinit();
+    var stream: record.Writer = .init(
+        std.testing.allocator,
+        &destination.writer,
+    );
+    defer stream.deinit();
+    try encode(&screen, .primary, &stream);
+
+    var generic_source: std.Io.Reader = .fixed(destination.written());
+    var generic = try decode(
+        &generic_source,
+        std.testing.io,
+        std.testing.allocator,
+        .{ .cols = 5, .rows = 3, .max_scrollback_bytes = 1 },
+    );
+    defer generic.deinit();
+    try std.testing.expect(!generic.screen.reflow_on_next_resize);
+
+    var source: std.Io.Reader = .fixed(destination.written());
+    var decoded = try decode(
+        &source,
+        std.testing.io,
+        std.testing.allocator,
+        .{
+            .cols = 5,
+            .rows = 3,
+            .max_scrollback_bytes = 1,
+            .reflow_on_next_resize = true,
+        },
+    );
+    defer decoded.deinit();
+
+    try std.testing.expect(decoded.screen.reflow_on_next_resize);
+    try decoded.screen.resize(.{ .cols = 3, .rows = 3, .reflow = false });
+    try std.testing.expect(!decoded.screen.reflow_on_next_resize);
+    const contents = try decoded.screen.dumpStringAlloc(
+        std.testing.allocator,
+        .{ .screen = .{} },
+    );
+    defer std.testing.allocator.free(contents);
+    try std.testing.expectEqualStrings("1AB\nCD", contents);
 }
 
 test "SCREEN encodes the minimal complete-page active suffix" {

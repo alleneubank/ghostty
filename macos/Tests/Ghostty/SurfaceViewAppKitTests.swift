@@ -1,7 +1,42 @@
+import Foundation
 @testable import Ghostty
 import Testing
 
 struct SurfaceViewAppKitTests {
+    @Test(arguments: ["default", "always"])
+    func persistedScrollbackUsesRestorableSurfaceIdentity(
+        windowSaveState: String
+    ) {
+        let id = UUID()
+
+        #expect(
+            Ghostty.SurfaceView.persistedScrollbackSessionUUID(
+                id: id,
+                windowSaveState: windowSaveState,
+                command: nil
+            ) == id
+        )
+    }
+
+    @Test func persistedScrollbackRejectsNonrestorableSurfaceIdentity() {
+        let id = UUID()
+
+        #expect(
+            Ghostty.SurfaceView.persistedScrollbackSessionUUID(
+                id: id,
+                windowSaveState: "never",
+                command: nil
+            ) == nil
+        )
+        #expect(
+            Ghostty.SurfaceView.persistedScrollbackSessionUUID(
+                id: id,
+                windowSaveState: "always",
+                command: "/usr/bin/printf custom"
+            ) == nil
+        )
+    }
+
     @Test(arguments: [
         ("\u{0008}", true),
         ("\u{001F}", true),

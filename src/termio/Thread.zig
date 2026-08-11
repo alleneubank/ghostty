@@ -40,6 +40,9 @@ const sync_reset_ms = 1000;
 /// The number of milliseconds between each movement during selection scrolling.
 const selection_scroll_ms = 15;
 
+/// The debounce interval for persisted scrollback manifest flushes.
+const termination_grace_default_ms = 100;
+
 /// Allocator used for some state
 alloc: std.mem.Allocator,
 
@@ -72,6 +75,21 @@ coalesce_data: Coalesce = .{},
 sync_reset: xev.Timer,
 sync_reset_c: xev.Completion = .{},
 sync_reset_cancel_c: xev.Completion = .{},
+
+/// Debounced background flush for persisted scrollback manifests.
+persisted_scrollback: xev.Timer,
+persisted_scrollback_c: xev.Completion = .{},
+persisted_scrollback_cancel_c: xev.Completion = .{},
+
+/// Timer used to bound the graceful child shutdown drain on termination.
+termination_grace: xev.Timer,
+termination_grace_c: xev.Completion = .{},
+termination_grace_cancel_c: xev.Completion = .{},
+termination_request_id: u64 = 0,
+/// True when the final snapshot was durably captured before the child was
+/// asked to leave an alternate screen. A later primary-only snapshot would
+/// erase the frame we are intentionally preserving for restore.
+termination_preflushed: bool = false,
 
 flags: packed struct {
     /// This is set to true only when an abnormal exit is detected. It
@@ -112,6 +130,14 @@ pub fn init(
     var sync_reset_h = try xev.Timer.init();
     errdefer sync_reset_h.deinit();
 
+    // This timer debounces persisted scrollback flushes.
+    var persisted_scrollback_h = try xev.Timer.init();
+    errdefer persisted_scrollback_h.deinit();
+
+    // This timer bounds graceful shutdown drainage during termination.
+    var termination_grace_h = try xev.Timer.init();
+    errdefer termination_grace_h.deinit();
+
     return Thread{
         .alloc = alloc,
         .loop = loop,
@@ -119,6 +145,8 @@ pub fn init(
         .scroll = scroll_h,
         .coalesce = coalesce_h,
         .sync_reset = sync_reset_h,
+        .persisted_scrollback = persisted_scrollback_h,
+        .termination_grace = termination_grace_h,
     };
 }
 
@@ -128,6 +156,8 @@ pub fn deinit(self: *Thread) void {
     self.scroll.deinit();
     self.coalesce.deinit();
     self.sync_reset.deinit();
+    self.persisted_scrollback.deinit();
+    self.termination_grace.deinit();
     self.stop.deinit();
     self.loop.deinit();
 }
@@ -321,9 +351,16 @@ fn drainMailbox(
             .crash => @panic("crash request, crashing intentionally"),
             .change_config => |config| {
                 defer config.alloc.destroy(config.ptr);
-                try io.changeConfig(data, config.ptr);
+                if (try io.changeConfig(data, config.ptr))
+                    self.startPersistedScrollbackTimer(cb, true, .config_change);
             },
             .inspector => |v| self.flags.has_inspector = v,
+            .persisted_scrollback_dirty => |v| self.startPersistedScrollbackTimer(
+                cb,
+                v.immediate,
+                .dirty,
+            ),
+            .prepare_termination => |v| self.prepareTermination(cb, v),
             .resize => |v| self.handleResize(cb, v),
             .size_report => |v| try io.sizeReport(data, v),
             .clear_screen => |v| try io.clearScreen(data, v.history),
@@ -384,6 +421,96 @@ fn startSynchronizedOutput(self: *Thread, cb: *CallbackData) void {
         CallbackData,
         cb,
         syncResetCallback,
+    );
+}
+
+const PersistedTimerReason = enum {
+    config_change,
+    dirty,
+    background_skip,
+    history_pending,
+    retry,
+    policy_reschedule,
+};
+
+fn startPersistedScrollbackTimer(
+    self: *Thread,
+    cb: *CallbackData,
+    immediate: bool,
+    reason: PersistedTimerReason,
+) void {
+    self.startPersistedScrollbackTimerDelay(
+        cb,
+        if (immediate) 1 else termio.Termio.persisted_scrollback_debounce_ms,
+        reason,
+    );
+}
+
+fn startPersistedScrollbackTimerDelay(
+    self: *Thread,
+    cb: *CallbackData,
+    delay_ms: u64,
+    reason: PersistedTimerReason,
+) void {
+    const action: []const u8 = if (self.persisted_scrollback_c.state() == .active)
+        "rescheduled"
+    else
+        "scheduled";
+    log.debug(
+        "persisted scrollback timer {s} reason={s} delay_ms={}",
+        .{ action, @tagName(reason), delay_ms },
+    );
+    self.persisted_scrollback.reset(
+        &self.loop,
+        &self.persisted_scrollback_c,
+        &self.persisted_scrollback_cancel_c,
+        delay_ms,
+        CallbackData,
+        cb,
+        persistedScrollbackCallback,
+    );
+}
+
+fn prepareTermination(
+    self: *Thread,
+    cb: *CallbackData,
+    req: @FieldType(termio.Message, "prepare_termination"),
+) void {
+    self.termination_request_id = req.request_id;
+
+    // Capture while the live child still owns the alternate screen. The
+    // graceful-shutdown request below can immediately make a TUI return to
+    // primary; allowing the post-grace flush to rewrite READY would lose the
+    // frame that the user was looking at when they quit.
+    self.termination_preflushed = false;
+    cb.io.persistedScrollbackFlushStarted();
+    self.termination_preflushed = preflush: {
+        const result = cb.io.flushPersistedScrollback(.{ .is_final_flush = true }) catch |err| {
+            log.warn(
+                "error flushing persisted scrollback before termination err={}",
+                .{err},
+            );
+            break :preflush false;
+        };
+        if (!preterminationCheckpointProtected(result)) break :preflush false;
+        log.info("persisted scrollback pre-termination checkpoint settled result={}", .{result});
+        break :preflush true;
+    };
+
+    cb.io.backend.beginGracefulShutdown();
+
+    const grace_ms = if (req.grace_ms == 0)
+        termination_grace_default_ms
+    else
+        req.grace_ms;
+    self.termination_grace.reset(
+        &self.loop,
+        &self.termination_grace_c,
+        &self.termination_grace_cancel_c,
+        grace_ms,
+        CallbackData,
+        cb,
+        terminationGraceCallback,
     );
 }
 
@@ -478,8 +605,133 @@ fn stopCallback(
     r: xev.Async.WaitError!void,
 ) xev.CallbackAction {
     _ = r catch unreachable;
-    cb_.?.self.loop.stop();
+    const cb = cb_.?;
+    if (cb.io.terminationRequested()) {
+        // A termination request already owns the bounded final-flush attempt.
+        // Do not start another synchronous flush while surface teardown joins
+        // this thread after that attempt times out.
+        log.info("persisted scrollback stop flush skipped reason=termination_attempted", .{});
+    } else {
+        // Normal surface stop is a final checkpoint; don't apply cadence-only
+        // lazy skips.
+        _ = cb.io.flushPersistedScrollback(.{ .is_final_flush = true }) catch |err| {
+            log.warn("error flushing persisted scrollback during stop err={}", .{err});
+        };
+    }
+    cb.self.loop.stop();
     return .disarm;
+}
+
+fn persistedScrollbackCallback(
+    cb_: ?*CallbackData,
+    _: *xev.Loop,
+    _: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    _ = r catch |err| switch (err) {
+        error.Canceled => return .disarm,
+        else => {
+            log.warn("error during persisted scrollback callback err={}", .{err});
+            return .disarm;
+        },
+    };
+
+    const cb = cb_ orelse return .disarm;
+    switch (cb.io.persistedScrollbackTimerDecision()) {
+        .none => {},
+        .skip => {
+            log.debug("persisted scrollback flush reason=background_skip", .{});
+            if (cb.io.persistedScrollbackRescheduleDelayMs()) |delay_ms| {
+                cb.self.startPersistedScrollbackTimerDelay(cb, delay_ms, .background_skip);
+            }
+        },
+        .flush => {
+            log.info("persisted scrollback flush reason=background", .{});
+            cb.io.persistedScrollbackFlushStarted();
+            // Timer-driven flushes keep lazy-first-write suppression.
+            if (cb.io.flushPersistedScrollback(.{})) |_| {
+                if (cb.io.persistedScrollbackRescheduleDelayMs()) |delay_ms| {
+                    cb.self.startPersistedScrollbackTimerDelay(cb, delay_ms, .history_pending);
+                }
+            } else |err| {
+                log.warn("error flushing persisted scrollback err={}", .{err});
+                if (cb.io.persistedScrollbackFlushFailed(err)) |retry_ms|
+                    cb.self.startPersistedScrollbackTimerDelay(cb, retry_ms, .retry);
+            }
+        },
+        .reschedule => |delay_ms| {
+            log.debug(
+                "persisted scrollback flush reason=background_reschedule delay_ms={}",
+                .{delay_ms},
+            );
+            cb.self.startPersistedScrollbackTimerDelay(cb, delay_ms, .policy_reschedule);
+        },
+    }
+    return .disarm;
+}
+
+fn terminationGraceCallback(
+    cb_: ?*CallbackData,
+    _: *xev.Loop,
+    _: *xev.Completion,
+    r: xev.Timer.RunError!void,
+) xev.CallbackAction {
+    _ = r catch |err| switch (err) {
+        error.Canceled => return .disarm,
+        else => {
+            log.warn("error during termination grace callback err={}", .{err});
+            return .disarm;
+        },
+    };
+
+    const cb = cb_ orelse return .disarm;
+    const request_id = cb.self.termination_request_id;
+    log.info("persisted scrollback flush reason=termination request_id={}", .{request_id});
+
+    const result: termio.Termio.TerminationResult = result: {
+        if (cb.self.termination_preflushed) {
+            log.info(
+                "persisted scrollback post-termination flush skipped reason=pre-grace-snapshot",
+                .{},
+            );
+            break :result .flushed;
+        }
+
+        cb.io.persistedScrollbackFlushStarted();
+        // Termination is a final checkpoint; don't apply cadence-only lazy skips.
+        const flush_result = cb.io.flushPersistedScrollback(.{ .is_final_flush = true }) catch |err| {
+            log.warn("error flushing persisted scrollback during termination err={}", .{err});
+            break :result .flush_failed;
+        };
+        break :result switch (flush_result) {
+            .unavailable, .up_to_date, .deferred, .published => .flushed,
+        };
+    };
+    log.info(
+        "persisted scrollback flush reason=termination_complete request_id={} result={}",
+        .{ request_id, result },
+    );
+    cb.io.completeTermination(request_id, result);
+    cb.self.loop.stop();
+    return .disarm;
+}
+
+fn preterminationCheckpointProtected(
+    result: termio.Termio.PersistedScrollbackFlushResult,
+) bool {
+    return switch (result) {
+        .published, .up_to_date, .deferred => true,
+        .unavailable => false,
+    };
+}
+
+test "an up-to-date pretermination checkpoint is protected" {
+    const testing = std.testing;
+
+    try testing.expect(preterminationCheckpointProtected(.published));
+    try testing.expect(preterminationCheckpointProtected(.up_to_date));
+    try testing.expect(preterminationCheckpointProtected(.deferred));
+    try testing.expect(!preterminationCheckpointProtected(.unavailable));
 }
 
 fn startScrollTimer(self: *Thread, cb: *CallbackData) void {

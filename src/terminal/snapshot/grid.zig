@@ -237,6 +237,8 @@ const terminal_hyperlink = @import("../hyperlink.zig");
 const terminal_page = @import("../page.zig");
 const terminal_style = @import("../style.zig");
 
+const log = std.log.scoped(.snapshot_grid);
+
 /// The Kitty virtual-placement placeholder remains wire-relevant even when
 /// runtime Kitty graphics support is compiled out.
 const kitty_virtual_placeholder: u21 = 0x10EEEE;
@@ -882,7 +884,13 @@ pub fn decode(
         row.* = row_value;
 
         const cells = page.getCells(row);
-        if (count > cells.len) return error.InvalidRowCellCount;
+        if (count > cells.len) {
+            log.warn(
+                "snapshot grid reject reason=invalid-row-cell-count cols={} count={} row={}",
+                .{ cells.len, count, y },
+            );
+            return error.InvalidRowCellCount;
+        }
         if (count == 0) continue;
 
         // The encoded cell width is framing: it determines exactly how many

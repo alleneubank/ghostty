@@ -82,8 +82,8 @@ class BaseTerminalController: NSWindowController,
     /// The previous frame information from the window
     private var savedFrame: SavedFrame?
 
-    /// Cache previously applied appearance to avoid unnecessary updates
-    private var appliedColorScheme: ghostty_color_scheme_e?
+    /// Cache previously applied appearance per surface to avoid notification loops.
+    private var appliedColorSchemes: [Ghostty.SurfaceView.ID: ghostty_color_scheme_e] = [:]
 
     /// The configuration derived from the Ghostty config so we don't need to rely on references.
     private var derivedConfig: DerivedConfig
@@ -340,7 +340,7 @@ class BaseTerminalController: NSWindowController,
 
         // If our surface tree becomes empty then we have no focused surface.
         if to.isEmpty {
-            focusedSurface = nil
+            focusedSurfaceDidChange(to: nil)
         }
         syncSurfaceTreeOcclusionState()
     }
@@ -818,7 +818,7 @@ class BaseTerminalController: NSWindowController,
         // keep track of our old one so undo sends focus back to the right place.
         let oldFocusedSurface = focusedSurface
         if focusedSurface == target {
-            focusedSurface = findNextFocusTargetAfterClosing(node: targetNode)
+            focusedSurfaceDidChange(to: findNextFocusTargetAfterClosing(node: targetNode))
         }
 
         // Remove the surface from our tree
@@ -1515,27 +1515,31 @@ extension BaseTerminalController: NSMenuItemValidation {
     /// ``syncAppearance(_:)`` via notification,
     /// so we avoid redundant calls.
     func updateColorSchemeForSurfaceTree() {
-        /// Derive the target scheme from `window-theme` or system appearance.
-        /// We set the scheme on surfaces so they pick the correct theme
-        /// and let ``syncAppearance(_:)`` update the window accordingly.
-        ///
-        /// Using App's effectiveAppearance here to prevent incorrect updates.
-        let themeAppearance = NSApplication.shared.effectiveAppearance
-        let scheme: ghostty_color_scheme_e
-        if themeAppearance.isDark {
-            scheme = GHOSTTY_COLOR_SCHEME_DARK
-        } else {
-            scheme = GHOSTTY_COLOR_SCHEME_LIGHT
-        }
-        guard scheme != appliedColorScheme else {
-            return
-        }
+        let fallback = NSApplication.shared.effectiveAppearance
+        var liveSurfaceIDs: Set<Ghostty.SurfaceView.ID> = []
         for surfaceView in surfaceTree {
-            if let surface = surfaceView.surface {
-                ghostty_surface_set_color_scheme(surface, scheme)
-            }
+            liveSurfaceIDs.insert(surfaceView.id)
+            let scheme = Self.surfaceColorScheme(
+                for: surfaceView.derivedConfig,
+                fallback: fallback
+            )
+            guard appliedColorSchemes[surfaceView.id] != scheme else { continue }
+            guard let surface = surfaceView.surface else { continue }
+            ghostty_surface_set_color_scheme(surface, scheme)
+            appliedColorSchemes[surfaceView.id] = scheme
         }
-        appliedColorScheme = scheme
+        appliedColorSchemes = appliedColorSchemes.filter {
+            liveSurfaceIDs.contains($0.key)
+        }
+    }
+
+    /// Resolve conditional terminal colors from this surface's window theme.
+    /// System appearance is only the fallback for an unforced theme.
+    static func surfaceColorScheme(
+        for config: Ghostty.SurfaceView.DerivedConfig,
+        fallback: NSAppearance
+    ) -> ghostty_color_scheme_e {
+        (config.windowAppearance ?? fallback).ghosttyColorScheme
     }
 }
 
