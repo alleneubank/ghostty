@@ -32,7 +32,7 @@ def main [
 
     # All known fuzzer targets. Each one has a corresponding binary
     # named fuzz-<name> and AFL++ output under afl-out/<name>/.
-    let all_fuzzers = [parser stream]
+    let all_fuzzers = [osc page parser snapshot stream]
 
     # If --fuzzer is given, restrict to just that target; otherwise run all.
     let fuzzers = if $fuzzer != null { [$fuzzer] } else { $all_fuzzers }

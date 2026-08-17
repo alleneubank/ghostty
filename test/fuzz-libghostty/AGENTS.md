@@ -3,6 +3,13 @@
 - Build all fuzzer with `zig build`
 - The list of available fuzzers is in `build.zig` (search for `fuzzers`).
 - Run a specific fuzzer with `zig build run-<name>` (e.g. `zig build run-parser`)
+- `page` interprets `snapshot/page_gen.zig` bytecode, encodes a PAGE, and
+  decodes it. A successful encode that fails to decode is a crash.
+- `snapshot` feeds VT via `snapshot/vt_feed.zig`: optional primary scrollback
+  (enough lines to complete history pages) and/or an alt-screen TUI (`1049h`,
+  optional `1049l`). A payload whose first byte is `0x1F` is bytecode
+  (`applyVtOps`) instead of raw VT. Encodes READY + history the way persist
+  capture does and restores them. Encode success plus decode failure is a crash.
 - Corpus directories follow the naming convention `corpus/<fuzzer>-<variant>`
   (e.g. `corpus/parser-initial`, `corpus/stream-cmin`).
 - Do NOT run `afl-tmin` unless explicitly requested — it is very slow.

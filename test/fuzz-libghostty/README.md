@@ -7,9 +7,11 @@ libghostty-vt (Zig module).
 
 | Target   | Binary        | Description                                             |
 | -------- | ------------- | ------------------------------------------------------- |
-| `osc`    | `fuzz-osc`    | OSC parser with allocator (`osc.Parser.next` + `end`)   |
-| `parser` | `fuzz-parser` | VT parser only (`Parser.next` byte-at-a-time)           |
-| `stream` | `fuzz-stream` | Full terminal stream (`nextSlice` + `next` via handler) |
+| `osc`      | `fuzz-osc`      | OSC parser with allocator (`osc.Parser.next` + `end`) |
+| `page`     | `fuzz-page`     | PAGE bytecode → encode → decode                       |
+| `parser`   | `fuzz-parser`   | VT parser only (`Parser.next` byte-at-a-time)         |
+| `snapshot` | `fuzz-snapshot` | VT scrollback and/or alt-screen TUI → persist READY + history |
+| `stream`   | `fuzz-stream`   | Full terminal stream (`nextSlice` + `next`)           |
 
 The osc target directly fuzzes the `osc.Parser` with an allocator enabled,
 exercising the allocating writer code paths for large payloads. The first
@@ -20,6 +22,15 @@ The stream target creates a small `Terminal` and exercises the readonly
 `Stream` handler, covering printing, CSI dispatch, OSC, DCS, SGR, cursor
 movement, scrolling regions, and more. The first byte of each input selects
 between the slice path (SIMD fast-path) and the scalar path.
+
+The page target interprets a two-byte grid header plus mutation opcodes
+(cell, style, hyperlink, grapheme, wide, shrink, wrap, fill, reuse, RGB,
+underline, explicit OSC8 id). Encode success plus decode failure is a crash.
+
+The snapshot target's first byte is a packed mode (size, pad-scrollback,
+enter/exit alt). The rest is raw VT unless the payload starts with `0x1F`,
+which selects a compact opcode stream (`applyVtOps`) that emits CSI/SGR/OSC8/
+ED22/REP/Kitty APC and related sequences.
 
 ## Prerequisites
 
