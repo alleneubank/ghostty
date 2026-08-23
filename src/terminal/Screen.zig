@@ -860,6 +860,38 @@ pub fn cursorAbsolute(self: *Screen, x: size.CellCountInt, y: size.CellCountInt)
     self.cursor.page_cell = page_rac.cell;
 }
 
+/// True when `id` has a cursor extra ref on this page (ref count greater
+/// than the number of cells that hold it). Compact/clone copies cell refs
+/// but not the extra, so `refCount > 0` is not enough.
+fn styleHasCursorExtra(page: *const Page, id: style.Id) bool {
+    if (id == style.default_id) return false;
+    if (id >= page.styles.layout.cap) return false;
+    const refs = page.styles.refCount(page.memory, id);
+    if (refs == 0) return false;
+    var cells: u32 = 0;
+    for (page.rows.ptr(page.memory)[0..page.size.rows]) |*row| {
+        for (row.cells.ptr(page.memory)[0..page.size.cols]) |*cell| {
+            if (cell.style_id == id) cells += 1;
+        }
+    }
+    return refs > cells;
+}
+
+fn hyperlinkHasCursorExtra(page: *const Page, id: hyperlink.Id) bool {
+    if (id == 0) return false;
+    if (id >= page.hyperlink_set.layout.cap) return false;
+    const refs = page.hyperlink_set.refCount(page.memory, id);
+    if (refs == 0) return false;
+    var cells: u32 = 0;
+    for (page.rows.ptr(page.memory)[0..page.size.rows]) |*row| {
+        for (row.cells.ptr(page.memory)[0..page.size.cols]) |*cell| {
+            if (!cell.hyperlink) continue;
+            if (page.lookupHyperlink(cell) == id) cells += 1;
+        }
+    }
+    return refs > cells;
+}
+
 /// Reloads the cursor pointer information into the screen. This is expensive
 /// so it should only be done in cases where the pointers are invalidated
 /// in such a way that its difficult to recover otherwise.
@@ -875,8 +907,20 @@ pub fn cursorReload(self: *Screen) void {
         self.cursor.page_pin.*,
     ) orelse reset: {
         const pin = self.pages.pin(.{ .active = .{} }).?;
-        self.cursor.page_pin.* = pin;
-        break :reset self.pages.pointFromPin(.active, pin).?;
+        const new_pt = self.pages.pointFromPin(.active, pin).?;
+
+        // cursorChangePin owns cross-page state migration. Set x/y first so
+        // its nested integrity checks observe the destination position.
+        self.cursor.x = @intCast(new_pt.active.x);
+        self.cursor.y = @intCast(new_pt.active.y);
+        self.cursorChangePin(pin);
+
+        // Migrating style or hyperlink state may grow and replace the
+        // destination page, so derive the point from the tracked pin again.
+        break :reset self.pages.pointFromPin(
+            .active,
+            self.cursor.page_pin.*,
+        ).?;
     };
 
     self.cursor.x = @intCast(pt.active.x);
@@ -885,18 +929,34 @@ pub fn cursorReload(self: *Screen) void {
     self.cursor.page_row = page_rac.row;
     self.cursor.page_cell = page_rac.cell;
 
-    // If we have a style, we need to ensure it is in the page because this
-    // method may also be called after a page change.
+    // After a page change the cloned cells may hold this style id without
+    // the cursor extra (`increaseCapacity` re-adds the extra; compact does
+    // not). Do not release a cell-owned ref. Forget the id and re-add.
     if (self.cursor.style_id != style.default_id) {
-        self.manualStyleUpdate() catch |err| {
-            // This failure should not happen because manualStyleUpdate
-            // handles page splitting, overflow, and more. This should only
-            // happen if we're out of RAM. In this case, we'll just degrade
-            // gracefully back to the default style.
-            log.err("failed to update style on cursor reload err={}", .{err});
-            self.cursor.style = .{};
-            self.cursor.style_id = 0;
-        };
+        const page = self.cursor.page_pin.node.page();
+        if (!styleHasCursorExtra(page, self.cursor.style_id)) {
+            self.cursor.style_id = style.default_id;
+            self.manualStyleUpdate() catch |err| {
+                // This failure should not happen because manualStyleUpdate
+                // handles page splitting, overflow, and more. This should only
+                // happen if we're out of RAM. In this case, we'll just degrade
+                // gracefully back to the default style.
+                log.err("failed to update style on cursor reload err={}", .{err});
+                self.cursor.style = .{};
+                self.cursor.style_id = 0;
+            };
+        }
+    }
+
+    // Same extra-missing case for hyperlinks. Repair here, not in
+    // cursorSetHyperlink: that is on Terminal.print's per-codepoint path.
+    if (self.cursor.hyperlink_id != 0) {
+        const page = self.cursor.page_pin.node.page();
+        if (!hyperlinkHasCursorExtra(page, self.cursor.hyperlink_id)) {
+            self.ensureCursorHyperlinkExtra() catch |err| {
+                log.warn("failed to restore hyperlink extra on cursor reload err={}", .{err});
+            };
+        }
     }
 }
 
@@ -2721,18 +2781,70 @@ pub fn endHyperlink(self: *Screen) void {
     self.cursor.hyperlink = null;
 }
 
+/// Ensure this page holds the cursor's extra hyperlink ref. Compact
+/// clones cell refs only; `increaseCapacity` re-adds the extra by
+/// value. Numeric ids are page-local, so a live slot at the cursor's
+/// stale id may be a different link.
+fn ensureCursorHyperlinkExtra(self: *Screen) PageList.IncreaseCapacityError!void {
+    assert(self.cursor.hyperlink_id != 0);
+    const page = self.cursor.page_pin.node.page();
+    const old_id = self.cursor.hyperlink_id;
+    if (hyperlinkHasCursorExtra(page, old_id)) return;
+
+    assert(self.cursor.hyperlink != null);
+    const link = self.cursor.hyperlink.?;
+    self.cursor.hyperlink_id = 0;
+    self.cursor.hyperlink = null;
+    // The extra is already missing. A failed reconstruct must not
+    // restore `old_id`: compact may have dropped that slot, and a
+    // live slot may be a different link. Drop the cursor extra.
+    var consumed = false;
+    errdefer {
+        if (!consumed) {
+            link.deinit(self.alloc);
+            self.alloc.destroy(link);
+        }
+    }
+    while (true) {
+        if (self.startHyperlinkOnce(link.*)) {
+            consumed = true;
+            link.deinit(self.alloc);
+            self.alloc.destroy(link);
+            return;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StringsOutOfMemory => _ = try self.increaseCapacity(
+                self.cursor.page_pin.node,
+                .string_bytes,
+            ),
+            error.SetOutOfMemory => _ = try self.increaseCapacity(
+                self.cursor.page_pin.node,
+                .hyperlink_bytes,
+            ),
+            error.SetNeedsRehash => _ = try self.increaseCapacity(
+                self.cursor.page_pin.node,
+                null,
+            ),
+        }
+        if (self.cursor.hyperlink_id != 0) {
+            consumed = true;
+            link.deinit(self.alloc);
+            self.alloc.destroy(link);
+            return;
+        }
+    }
+}
+
 /// Set the current hyperlink state on the current cell.
 pub fn cursorSetHyperlink(self: *Screen) PageList.IncreaseCapacityError!void {
     assert(self.cursor.hyperlink_id != 0);
 
     var page = self.cursor.page_pin.node.page();
-    if (page.setHyperlink(
+    if (page.setHyperlinkBorrowed(
         self.cursor.page_row,
         self.cursor.page_cell,
         self.cursor.hyperlink_id,
     )) {
-        // Success, increase the refcount for the hyperlink.
-        page.hyperlink_set.use(page.memory, self.cursor.hyperlink_id);
         return;
     } else |err| switch (err) {
         // hyperlink_map is out of space, realloc the page to be larger
@@ -12009,4 +12121,254 @@ test "Screen: promptClickMove click right of input cursor on last char" {
 
     try testing.expectEqual(@as(usize, 1), result.right);
     try testing.expectEqual(@as(usize, 0), result.left);
+}
+
+test "Screen: cursorReload after page change does not release a stale style id" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 0,
+    });
+    defer s.deinit();
+
+    // Style lives on the cursor only — no cell holds it — so compact
+    // builds a replacement page with zero style capacity.
+    try s.setAttribute(.{ .bold = {} });
+    try testing.expect(s.cursor.style_id != style.default_id);
+
+    {
+        const node = (try s.pages.compact(s.cursor.page_pin.node)).?;
+        try testing.expectEqual(0, node.capacity().styles);
+        s.cursorReload();
+    }
+
+    try testing.expect(s.cursor.style.flags.bold);
+    try testing.expect(s.cursor.style_id != style.default_id);
+    const page = s.cursor.page_pin.node.page();
+    try testing.expectEqual(
+        @as(u16, 1),
+        page.styles.refCount(page.memory, s.cursor.style_id),
+    );
+}
+
+test "Screen: cursorReload after compact keeps a cursor extra when cells hold the style" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 0,
+    });
+    defer s.deinit();
+
+    try s.setAttribute(.{ .bold = {} });
+    try s.testWriteString("A");
+    {
+        const page = s.cursor.page_pin.node.page();
+        try testing.expectEqual(
+            @as(u16, 2),
+            page.styles.refCount(page.memory, s.cursor.style_id),
+        );
+    }
+
+    {
+        _ = (try s.pages.compact(s.cursor.page_pin.node)).?;
+        s.cursorReload();
+    }
+
+    const page = s.cursor.page_pin.node.page();
+    try testing.expectEqual(
+        @as(u16, 2),
+        page.styles.refCount(page.memory, s.cursor.style_id),
+    );
+    try s.setAttribute(.unset);
+    page.assertIntegrity();
+}
+
+test "Screen: cursorSetHyperlink after compact re-establishes a cursor-only id" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 0,
+    });
+    defer s.deinit();
+
+    try s.startHyperlink("http://b.example/", null);
+    try s.testWriteString("X");
+    s.endHyperlink();
+    try s.startHyperlink("http://a.example/", null);
+    s.cursorHorizontalAbsolute(0);
+
+    {
+        _ = (try s.pages.compact(s.cursor.page_pin.node)).?;
+        s.cursorReload();
+    }
+
+    try s.cursorSetHyperlink();
+    s.cursor.page_pin.node.page().assertIntegrity();
+}
+
+test "Screen: cursorSetHyperlink after compact does not adopt a remapped id" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 0,
+    });
+    defer s.deinit();
+
+    // Cursor A is id 1, a temporary live link is id 2, and cell B is id 3.
+    // Releasing the temporary link leaves only B for compact to clone, so B
+    // naturally becomes id 1 while the cursor still holds A's stale id 1.
+    try s.startHyperlink("http://a.example/", "a");
+    _ = try s.increaseCapacity(s.cursor.page_pin.node, .hyperlink_bytes);
+    try testing.expectEqual(@as(hyperlink.Id, 1), s.cursor.hyperlink_id);
+
+    const old_page = s.cursor.page_pin.node.page();
+    const temporary_id = try old_page.insertHyperlink(.{
+        .id = .{ .explicit = "temporary" },
+        .uri = "http://temporary.example/",
+    });
+    const b_id = try old_page.insertHyperlink(.{
+        .id = .{ .explicit = "b" },
+        .uri = "http://b.example/",
+    });
+    try testing.expectEqual(@as(hyperlink.Id, 2), temporary_id);
+    try testing.expectEqual(@as(hyperlink.Id, 3), b_id);
+
+    const old_rac = old_page.getRowAndCell(0, 0);
+    old_rac.cell.* = Cell.init('X');
+    try old_page.setHyperlink(old_rac.row, old_rac.cell, b_id);
+    old_page.hyperlink_set.release(old_page.memory, temporary_id);
+
+    {
+        _ = (try s.pages.compact(s.cursor.page_pin.node)).?;
+        const page = s.cursor.page_pin.node.page();
+        const rac = s.cursor.page_pin.rowAndCell();
+        const remapped_b = page.lookupHyperlink(rac.cell).?;
+        try testing.expectEqualStrings(
+            "http://b.example/",
+            page.hyperlink_set.get(page.memory, remapped_b).uri.slice(page.memory),
+        );
+        try testing.expectEqualStrings("http://a.example/", s.cursor.hyperlink.?.uri);
+        try testing.expectEqual(remapped_b, s.cursor.hyperlink_id);
+        s.cursorReload();
+    }
+
+    try s.cursorSetHyperlink();
+    try testing.expectEqualStrings("http://a.example/", s.cursor.hyperlink.?.uri);
+    const page = s.cursor.page_pin.node.page();
+    const entry = page.hyperlink_set.get(page.memory, s.cursor.hyperlink_id);
+    try testing.expectEqualStrings("http://a.example/", entry.uri.slice(page.memory));
+    page.assertIntegrity();
+}
+
+test "Screen: cursorReload after compact drops hyperlink on OOM" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = 0,
+    });
+    defer s.deinit();
+
+    try s.startHyperlink("http://a.example/", null);
+    {
+        _ = (try s.pages.compact(s.cursor.page_pin.node)).?;
+    }
+
+    var failing = testing.FailingAllocator.init(alloc, .{});
+    failing.fail_index = failing.alloc_index;
+    {
+        const original_alloc = s.alloc;
+        defer s.alloc = original_alloc;
+        s.alloc = failing.allocator();
+        s.cursorReload();
+        try testing.expectEqual(@as(?*hyperlink.Hyperlink, null), s.cursor.hyperlink);
+        try testing.expectEqual(@as(hyperlink.Id, 0), s.cursor.hyperlink_id);
+    }
+    s.endHyperlink();
+    try s.startHyperlink("http://b.example/", null);
+}
+
+test "Screen: scrollClear migrates cursor extras across pages" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{
+        .cols = 80,
+        .rows = 24,
+        .max_scrollback_bytes = null,
+    });
+    defer s.deinit();
+
+    // Fill the current page without allocating another. The first grow in
+    // scrollClear must then allocate a new page while this one stays alive as
+    // history, exercising the ED3 page transition rather than compact.
+    s.cursorAbsolute(0, s.pages.rows - 1);
+    const initial_node = s.cursor.page_pin.node;
+    const rows_to_fill = initial_node.capacity().rows - initial_node.rows();
+    for (0..rows_to_fill) |_| try s.testWriteString("\n");
+    try testing.expectEqual(initial_node.capacity().rows, initial_node.rows());
+    try testing.expectEqual(initial_node, s.cursor.page_pin.node);
+
+    try s.setAttribute(.{ .bold = {} });
+    try s.startHyperlink("http://a.example/", "a");
+    try s.testWriteString("X");
+
+    const old_style_id = s.cursor.style_id;
+    const old_hyperlink_id = s.cursor.hyperlink_id;
+    const old_page = initial_node.page();
+    try testing.expectEqual(
+        @as(u16, 2),
+        old_page.styles.refCount(old_page.memory, old_style_id),
+    );
+    try testing.expectEqual(
+        @as(u16, 2),
+        old_page.hyperlink_set.refCount(old_page.memory, old_hyperlink_id),
+    );
+
+    try s.scrollClear();
+
+    try testing.expect(initial_node != s.cursor.page_pin.node);
+    try testing.expectEqual(
+        @as(u16, 1),
+        old_page.styles.refCount(old_page.memory, old_style_id),
+    );
+    try testing.expectEqual(
+        @as(u16, 1),
+        old_page.hyperlink_set.refCount(old_page.memory, old_hyperlink_id),
+    );
+
+    const new_page = s.cursor.page_pin.node.page();
+    try testing.expect(s.cursor.style_id != style.default_id);
+    try testing.expectEqual(
+        @as(u16, 1),
+        new_page.styles.refCount(new_page.memory, s.cursor.style_id),
+    );
+    try testing.expect(s.cursor.hyperlink_id != 0);
+    try testing.expectEqualStrings("http://a.example/", s.cursor.hyperlink.?.uri);
+    try testing.expectEqual(
+        @as(u16, 1),
+        new_page.hyperlink_set.refCount(new_page.memory, s.cursor.hyperlink_id),
+    );
+    old_page.assertIntegrity();
+    new_page.assertIntegrity();
 }

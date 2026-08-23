@@ -1422,16 +1422,33 @@ pub const Page = struct {
         return id;
     }
 
-    /// Set the hyperlink for the given cell. If the cell already has a
-    /// hyperlink, then this will handle memory management and refcount
-    /// update for the prior hyperlink.
+    /// Set the hyperlink for the given cell, consuming one caller-owned
+    /// reference to `id`. On error, the reference remains caller-owned.
     ///
-    /// DOES NOT increment the reference count for the new hyperlink!
-    ///
-    /// Caller is responsible for updating the refcount in the hyperlink
-    /// set as necessary by calling `use` if the id was not acquired with
-    /// `add`.
+    /// If the cell already holds `id`, its old reference is released so the
+    /// supplied reference becomes the cell's reference. Callers with only a
+    /// borrowed live ID must use `setHyperlinkBorrowed` instead.
     pub inline fn setHyperlink(self: *Page, row: *Row, cell: *Cell, id: hyperlink.Id) error{HyperlinkMapOutOfMemory}!void {
+        return self.setHyperlinkRef(row, cell, id, .acquired);
+    }
+
+    /// Set the hyperlink for the given cell from a borrowed live ID. This
+    /// acquires a cell reference only when the cell does not already hold the
+    /// same ID. The cursor print path uses this because its extra ref remains
+    /// cursor-owned.
+    pub inline fn setHyperlinkBorrowed(self: *Page, row: *Row, cell: *Cell, id: hyperlink.Id) error{HyperlinkMapOutOfMemory}!void {
+        return self.setHyperlinkRef(row, cell, id, .borrowed);
+    }
+
+    const HyperlinkRefOwnership = enum { acquired, borrowed };
+
+    inline fn setHyperlinkRef(
+        self: *Page,
+        row: *Row,
+        cell: *Cell,
+        id: hyperlink.Id,
+        comptime ownership: HyperlinkRefOwnership,
+    ) error{HyperlinkMapOutOfMemory}!void {
         defer self.assertIntegrity();
 
         const cell_offset = getOffset(Cell, self.memory, cell);
@@ -1443,25 +1460,23 @@ pub const Page = struct {
         };
 
         if (gop.found_existing) {
-            // Always release the old hyperlink, because even if it's actually
-            // the same as the one we're setting, we'd end up double-counting
-            // if we left the reference count be, because the caller does not
-            // know whether it's the same and will have increased the count
-            // outside of this function.
-            self.hyperlink_set.release(self.memory, gop.value_ptr.*);
-
-            // If the hyperlink matches then we don't need to do anything.
             if (gop.value_ptr.* == id) {
-                // It is possible for cell hyperlink to be false but row
-                // must never be false. The cell hyperlink can be false because
-                // in Terminal.print we clear the hyperlink for the cursor cell
-                // before writing the cell again, so if someone prints over
-                // a cell with a matching hyperlink this state can happen.
-                // This is tested in Terminal.zig.
+                // An acquired ref replaces the cell's indistinguishable old
+                // ref. A borrowed ref needs no count change because the cell
+                // already owns one, even if Terminal.print cleared its flag.
+                if (ownership == .acquired) {
+                    self.hyperlink_set.release(self.memory, id);
+                }
                 assert(row.hyperlink);
                 cell.hyperlink = true;
                 return;
             }
+
+            self.hyperlink_set.release(self.memory, gop.value_ptr.*);
+        }
+
+        if (ownership == .borrowed) {
+            self.hyperlink_set.use(self.memory, id);
         }
 
         // Set the hyperlink on the cell and in the map.
@@ -4427,4 +4442,38 @@ test "Page layout avoids double rounding hyperlink map capacity" {
         @as(u32, 64),
         layout.hyperlink_map_layout.capacity,
     );
+}
+
+test "Page setHyperlink same id after print wipe keeps leftover ref" {
+    var page = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+    });
+    defer page.deinit();
+
+    const id = try page.insertHyperlink(.{
+        .id = .{ .implicit = 0 },
+        .uri = "https://example.com",
+    });
+    const rac = page.getRowAndCell(0, 0);
+    rac.cell.* = .{
+        .content_tag = .codepoint,
+        .content = .{ .codepoint = .{ .data = 'A' } },
+    };
+    try page.setHyperlink(rac.row, rac.cell, id);
+    try testing.expectEqual(@as(u16, 1), page.hyperlink_set.refCount(page.memory, id));
+
+    // The acquired form consumes a fresh ref even for the same ID.
+    page.hyperlink_set.use(page.memory, id);
+    try page.setHyperlink(rac.row, rac.cell, id);
+    try testing.expectEqual(@as(u16, 1), page.hyperlink_set.refCount(page.memory, id));
+
+    // Terminal.print overwrites the cell bits without releasing the map
+    // entry. Re-attaching the same id must not drop that leftover ref.
+    rac.cell.hyperlink = false;
+    try page.setHyperlinkBorrowed(rac.row, rac.cell, id);
+    try testing.expect(rac.cell.hyperlink);
+    try testing.expectEqual(id, page.lookupHyperlink(rac.cell).?);
+    try testing.expectEqual(@as(u16, 1), page.hyperlink_set.refCount(page.memory, id));
+    page.assertIntegrity();
 }
