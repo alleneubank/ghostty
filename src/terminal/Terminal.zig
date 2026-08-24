@@ -7421,6 +7421,86 @@ test "Terminal: print wide char at right edge with hyperlink" {
     }
 }
 
+// A cursor style or hyperlink id is an index into a RefCountedSet that lives
+// in one page's memory, so any reload that lands the cursor on a different
+// page must release those ids on the page that issued them and rebuild them
+// by value on the destination. When `cursorReload` moved its pin across pages
+// directly, the cursor kept an id that was already dead on the page it now
+// pointed at, and the next print attached a cell to it. Found via fuzzing.
+test "Terminal: scroll_complete across pages keeps cursor hyperlink refs page-local" {
+    const alloc = testing.allocator;
+
+    // Minimized from a 774-byte AFL input; no byte can be removed. Reading it:
+    //
+    //   A                 print, so REP has something to repeat
+    //   ESC [ 48111 b     REP, filling the page and spilling onto a second
+    //   ESC ] 8 ; ; 0x93  OSC 8, empty URI, terminated by a C1 byte
+    //   ESC [ 11 A        CUU, moving the cursor back onto the first page
+    //   ESC [ 22 J        ED 22, i.e. scroll_complete -> Screen.scrollClear
+    //   B                 print, which attaches the cursor hyperlink
+    //   ESC ] 8 ; ; ESC   OSC 8, aborted by the trailing ESC
+    //
+    // The exact bytes matter. Both the C1 terminator and the empty URI shift
+    // where the OSC dispatches relative to the cursor motion; a BEL terminator
+    // or a non-empty URI does not reproduce. The grid must also be wide enough
+    // to fill a page from a single REP, so this does not reproduce at 80x24.
+    const input = "A\x1b[48111b\x1b]8;;\x93\x1b[11A\x1b[22JB\x1b]8;;\x1b";
+
+    var t = try init(testing.io, alloc, .{ .cols = 200, .rows = 50 });
+    defer t.deinit(alloc);
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(input);
+    }
+
+    // Check the ref counts directly instead of leaning on the page integrity
+    // check, which only runs when slow_runtime_safety is enabled. Every cell
+    // holding an id owns a reference to it, so a count below the number of
+    // holders means a live cell points at an entry that has been freed.
+    var node_ = t.screens.active.pages.pages.first;
+    while (node_) |node| : (node_ = node.next) {
+        const page = node.page();
+        const cap = page.hyperlink_set.layout.cap;
+        if (cap == 0) continue;
+
+        const holders = try alloc.alloc(u32, cap);
+        defer alloc.free(holders);
+        @memset(holders, 0);
+
+        for (page.rows.ptr(page.memory)[0..page.size.rows]) |*row| {
+            if (!row.hyperlink) continue;
+            for (row.cells.ptr(page.memory)[0..page.size.cols]) |*cell| {
+                if (!cell.hyperlink) continue;
+                const id = page.lookupHyperlink(cell) orelse continue;
+                if (id < cap) holders[id] += 1;
+            }
+        }
+
+        for (holders, 0..) |held, id| {
+            if (held == 0) continue;
+            const refs = page.hyperlink_set.refCount(page.memory, @intCast(id));
+            if (refs < held) {
+                log.err(
+                    "hyperlink id={d} refs={d} cells={d}",
+                    .{ id, refs, held },
+                );
+                return error.MismatchedHyperlinkRef;
+            }
+        }
+    }
+
+    // The cursor's own extra reference must live on the cursor's page.
+    const cursor = &t.screens.active.cursor;
+    if (cursor.hyperlink_id != 0) {
+        const page = cursor.page_pin.node.page();
+        try testing.expect(
+            page.hyperlink_set.refCount(page.memory, cursor.hyperlink_id) > 0,
+        );
+    }
+}
+
 test "Terminal: linefeed and carriage return" {
     var t = try init(testing.io, testing.allocator, .{ .cols = 80, .rows = 80 });
     defer t.deinit(testing.allocator);
