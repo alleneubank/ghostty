@@ -110,7 +110,12 @@ inside a sequence.
 - REQ-SNAPSHOT-047: Capture must publish the stream continuation that reproduces the live parser state. `ContinuationUnavailable`, writer failure, or allocation failure aborts that capture and leaves the prior generation loadable; capture may encode `.ground` only when continuation tracking reports an empty suffix.
 - REQ-SNAPSHOT-048: `ghostty_runtime_config_s` may supply `persisted_scrollback_root` as an absolute, null-terminated path borrowed only for `ghostty_app_new`. Zig rejects a non-absolute supplied path, copies an accepted path before returning across the C boundary, and preserves ambient XDG/default behavior when the field is `NULL`.
 - REQ-SNAPSHOT-049: The selected persistence root is explicit app/surface/termio context for restore, save, active-session registration, writer leases, and stale cleanup. `Termio` retains its own root copy even while persistence is disabled so a later config reload enables the same store. The detached cleanup worker owns an independent copy that remains valid after App teardown. No persistence root is stored in new process-global state or installed through environment mutation.
+- REQ-SNAPSHOT-050: The macOS host resolves the root before `ghostty_app_new` in this order: a nonempty absolute `XDG_STATE_HOME` selects `<xdg>/ghostty/session`; otherwise an available ReleaseLocal App Group container selects `<container>/Library/Application Support/com.mitchellh.ghostty/session`; otherwise it selects `~/.local/state/ghostty/session`. Empty or relative `XDG_STATE_HOME` is diagnosed and treated as unset. An explicit XDG root is an intentional unprotected override.
+- REQ-SNAPSHOT-051: Only ReleaseLocal carries App Group `H93YRR23HH.com.mitchellh.ghostty.snapshots` and the matching Info.plist resolver identifier. Its `build-local.sh` manual signing pass selects a Developer ID Application identity for Team `H93YRR23HH`, applies the hardened-runtime distribution seal from `GhosttyReleaseLocal.entitlements` without `get-task-allow`, and may submit through the Keychain profile selected by `GHOSTTY_NOTARY_PROFILE` (default `ghostty-notary`) for stapling. Official Release and ad-hoc Debug builds expose no App Group resolver identifier and keep legacy XDG/default placement.
+- REQ-SNAPSHOT-052: Startup emits one source diagnostic naming `app-group`, `explicit-xdg`, `legacy-default`, or `group-unavailable-fallback`. Invalid XDG and group-unavailable fallback are warnings. App Group selection claims `macos15-app-group` protection only when the running app satisfies the notarized code requirement; macOS 13–14 and signed-but-unnotarized builds warn that the isolation guarantee is unavailable.
+- REQ-SNAPSHOT-053: Protected-root placement does not change GSSM/GHOSTSNP encoding, permissions, checksums, retention, write scheduling, or write volume. Existing XDG stores are neither migrated nor consulted when the App Group root is selected, and product code never deletes the legacy store.
 - REQ-SNAPSHOT-054: Persistence ownership is scoped by `(root, case-insensitive session id)`. Equal session ids in distinct roots do not block, restore, write, lease, or clean one another; aliases within one root still fail closed.
+- REQ-SNAPSHOT-055: A Developer ID-signed, hardened, notarized, and stapled ReleaseLocal app on macOS 15 or newer must deny a fresh unentitled probe app filesystem access to the App Group snapshot store after any access prompt is denied. Commands launched inside Ghostty are a documented v1 threat-boundary limitation: responsible-app inheritance may permit their access and that result is recorded but does not weaken unrelated-app isolation acceptance.
 
 ## Invariants
 
@@ -181,6 +186,9 @@ inside a sequence.
 16. **Write-path verify is framing; restore is codec order.** Steady-state publish verifies CRC + `page.discard` / READY framing and does not hydrate. Restore applies HISTORY/PAGE in GHOSTSNP order with no offset-reverse walk (REQ-SNAPSHOT-044, REQ-SNAPSHOT-045). (2026-08-17, provisional — BRIEF cuts 1–2)
 17. **FINISH keeps a matching PAGE log.** Restore of FINISH ignores the history file, so emptying that file would make a later READY-only drop those pages. Epoch/quit/overflow capture writes FINISH plus a HISTORY replace of the pages that still fit. Later checkpoints are READY + append. Publish refuses `FinishHistoryDropped` when a non-FINISH successor would commit an empty log over a FINISH slot. An already-committed empty FINISH with live pages re-enters through one FINISH+HISTORY rewrite, then READY. (2026-08-19, provisional — operator ordered PAGE-log keep)
 18. **Identity must be restorable.** A one-shot macOS UUID is not a persistence identity. Until a durable identity exists independently of AppKit restoration, `window-save-state = never` and custom-command windows pass no session id and write no unreachable transcript. (2026-08-24, provisional — fail-closed identity policy)
+19. **ReleaseLocal protected root.** Signed ReleaseLocal uses App Group `H93YRR23HH.com.mitchellh.ghostty.snapshots` unless a valid explicit XDG root overrides it. Release and Debug remain on their existing XDG/default behavior. (2026-08-27, ratified — operator supplied protected-store plan)
+20. **No legacy migration.** Selecting the App Group starts an independent store; legacy XDG snapshots remain untouched until the operator separately approves moving the inventoried path to Trash. (2026-08-27, ratified)
+21. **Threat boundary v1.** OS denial for unrelated unentitled apps is release-gating. A hostile command running inside Ghostty is not isolated by an XPC broker in v1 and is recorded as a limitation. (2026-08-27, ratified)
 
 ## Non-goals
 
@@ -193,6 +201,9 @@ inside a sequence.
 - Changing window restoration semantics (`window-save-state`) beyond coexistence with session-id checkpoints.
 - Making lazy first-write or idle skip timing user-configurable.
 - Maintaining a separate GHOSTSNP FINISH artifact across multi-file append publishes.
+- Migrating or deleting legacy XDG snapshots in product code.
+- Encrypting snapshot bytes, introducing an XPC broker, or storing bulk terminal state through AppKit restoration.
+- Isolating snapshot files from hostile commands launched inside Ghostty in v1.
 
 ## Acceptance Criteria
 
@@ -231,8 +242,11 @@ inside a sequence.
 - [ ] Oversized READY state fails within its allocation cap and does not retry until the terminal generation changes.
 - [ ] Cleanup ownership excludes a new surface through the complete check/delete interval and refuses recursive residue.
 - [ ] Full App mailboxes, stalled Flatpak startup, and native children that ignore graceful shutdown cannot make surface teardown wait indefinitely or abandon child ownership.
+- [ ] Root-selection tests cover explicit XDG precedence, invalid XDG continuation, App Group success, group failure fallback, and unchanged non-ReleaseLocal legacy selection.
 - [ ] The C boundary rejects a relative custom root, copies an absolute root during `ghostty_app_new`, and leaves `NULL` embedders on existing XDG behavior.
 - [ ] Restore, save, active ownership, leases, and cleanup remain isolated between two explicit roots; the detached cleanup worker still uses its owned root after App teardown releases its copy.
+- [ ] A Developer ID-signed, hardened, notarized, and stapled ReleaseLocal relaunch restores a uniquely marked session from the App Group store without creating or modifying the legacy XDG store; forced group failure and explicit XDG exercise their documented fallbacks.
+- [ ] On macOS 15 or newer, a fresh unentitled probe app denied any prompt cannot read, enumerate, create, or modify the protected store. A child-shell probe result is recorded as the v1 threat boundary.
 
 ## Test Traceability
 
@@ -264,7 +278,11 @@ inside a sequence.
 - REQ-SNAPSHOT-046: `persisted scrollback epoch encode is a FINISH snapshot`, `persisted scrollback restore uses decodeExact for a FINISH ready slot`, `FINISH capture includes a matching HISTORY replace`, `publish refuses READY-only successor of a FINISH slot`, `publish allows READY-only successor of FINISH when PAGE log is populated`, `publish allows READY-only successor of a viewport-only FINISH`, `publish aborts when FINISH successor cannot classify the committed ready`, `publish aborts when committed ready framing cannot be classified`, `FINISH then FINISH successor restore keeps history pages`, `persisted scrollback checkpoint after FINISH returns to READY when the PAGE log is populated`, and `persisted scrollback FINISH capture is not history-pending when the live watermark matches`
 - REQ-SNAPSHOT-047: `persisted capture rejects unavailable continuation state`
 - REQ-SNAPSHOT-048/049/054: C boundary root validation/copy tests; `custom roots isolate session paths ownership leases and cleanup`; `cleanup worker owns root after app teardown`
+- REQ-SNAPSHOT-050..052: Swift `PersistedScrollbackRootResolverTests` plus ReleaseLocal Info.plist/entitlement inspection
+- REQ-SNAPSHOT-053: existing persisted-scrollback codec, publish, retention, permission, and scheduling floors
+- REQ-SNAPSHOT-055: signed ReleaseLocal restore/fallback/override E2E and fresh unentitled probe-app denial on macOS 15+
 
 ## Risk
 
 - REQ-SNAPSHOT-045 and REQ-SNAPSHOT-046 change the session-directory byte layout (HISTORY order, epoch FINISH). This is a store hard-break under REQ-SNAPSHOT-024; no migration of older session directories. High-risk: on-disk format.
+- REQ-SNAPSHOT-048..055 change a native C boundary, signing/entitlement configuration, and the macOS storage security boundary. High-risk: public API, security, and release configuration; approved by the operator's 2026-08-27 protected-store plan.

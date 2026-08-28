@@ -5,6 +5,7 @@
 .DS_Store
 .vscode/
 .direnv/
+.env.local
 .envrc.local
 .flatpak-builder/
 zig-cache/

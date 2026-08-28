@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 import UserNotifications
 import GhosttyKit
 import AppKit
+import Security
 
 protocol GhosttyAppDelegate: AnyObject {
     /// Called when a callback needs access to a specific surface. This should return nil
@@ -11,6 +12,181 @@ protocol GhosttyAppDelegate: AnyObject {
 }
 
 extension Ghostty {
+    struct PersistedScrollbackRoot {
+        enum Source: String {
+            case appGroup = "app-group"
+            case explicitXDG = "explicit-xdg"
+            case legacyDefault = "legacy-default"
+            case groupUnavailableFallback = "group-unavailable-fallback"
+        }
+
+        enum DiagnosticLevel {
+            case info
+            case warning
+        }
+
+        static let appGroupInfoKey = "GhosttySnapshotAppGroupIdentifier"
+
+        let url: URL
+        /// A nil value preserves the native embedder's ambient XDG/HOME
+        /// lookup. ReleaseLocal selections use an explicit URL.
+        let runtimeURL: URL?
+        let source: Source
+        let invalidXDGStateHome: String?
+        let appGroupProtectionGuaranteed: Bool
+        let diagnosticLevel: DiagnosticLevel
+
+        static func resolve(
+            environment: [String: String],
+            homeDirectory: URL,
+            appGroupIdentifier: String?,
+            groupContainer: (String) -> URL?,
+            operatingSystemVersion: OperatingSystemVersion,
+            appIsNotarized: Bool = true
+        ) -> Self {
+            let xdg = environment["XDG_STATE_HOME"]
+            if let xdg, !xdg.isEmpty, (xdg as NSString).isAbsolutePath {
+                let url = URL(fileURLWithPath: xdg, isDirectory: true)
+                    .appendingPathComponent("ghostty", isDirectory: true)
+                    .appendingPathComponent("session", isDirectory: true)
+                return .init(
+                    url: url,
+                    runtimeURL: url,
+                    source: .explicitXDG,
+                    invalidXDGStateHome: nil,
+                    appGroupProtectionGuaranteed: false,
+                    diagnosticLevel: .info
+                )
+            }
+
+            let invalidXDG = xdg == nil ? nil : xdg
+            if let appGroupIdentifier, !appGroupIdentifier.isEmpty {
+                if let container = groupContainer(appGroupIdentifier) {
+                    let url = container
+                        .appendingPathComponent("Library", isDirectory: true)
+                        .appendingPathComponent("Application Support", isDirectory: true)
+                        .appendingPathComponent("com.mitchellh.ghostty", isDirectory: true)
+                        .appendingPathComponent("session", isDirectory: true)
+                    return .init(
+                        url: url,
+                        runtimeURL: url,
+                        source: .appGroup,
+                        invalidXDGStateHome: invalidXDG,
+                        appGroupProtectionGuaranteed: operatingSystemVersion.majorVersion >= 15 && appIsNotarized,
+                        diagnosticLevel: operatingSystemVersion.majorVersion >= 15 && appIsNotarized ? .info : .warning
+                    )
+                }
+
+                let url = legacyDefault(homeDirectory: homeDirectory)
+                return .init(
+                    url: url,
+                    runtimeURL: url,
+                    source: .groupUnavailableFallback,
+                    invalidXDGStateHome: invalidXDG,
+                    appGroupProtectionGuaranteed: false,
+                    diagnosticLevel: .warning
+                )
+            }
+
+            return .init(
+                url: legacyDefault(homeDirectory: homeDirectory),
+                runtimeURL: nil,
+                source: .legacyDefault,
+                invalidXDGStateHome: invalidXDG,
+                appGroupProtectionGuaranteed: false,
+                diagnosticLevel: .info
+            )
+        }
+
+        static func current() -> Self {
+            let environment = ProcessInfo.processInfo.environment
+            let groupIdentifier = Bundle.main.object(
+                forInfoDictionaryKey: appGroupInfoKey
+            ) as? String
+            return resolve(
+                environment: environment,
+                homeDirectory: legacyHomeDirectory(
+                    environment: environment,
+                    fallback: FileManager.default.homeDirectoryForCurrentUser
+                ),
+                appGroupIdentifier: groupIdentifier,
+                groupContainer: { identifier in
+                    FileManager.default.containerURL(
+                        forSecurityApplicationGroupIdentifier: identifier
+                    )
+                },
+                operatingSystemVersion: ProcessInfo.processInfo.operatingSystemVersion,
+                appIsNotarized: currentAppIsNotarized()
+            )
+        }
+
+        static func currentAppIsNotarized() -> Bool {
+            let flags = SecCSFlags(rawValue: 0)
+            var code: SecCode?
+            guard SecCodeCopySelf(flags, &code) == errSecSuccess, let code else {
+                return false
+            }
+
+            var requirement: SecRequirement?
+            guard SecRequirementCreateWithString(
+                "notarized" as CFString,
+                flags,
+                &requirement
+            ) == errSecSuccess, let requirement else {
+                return false
+            }
+
+            return SecCodeCheckValidity(code, flags, requirement) == errSecSuccess
+        }
+
+        static func legacyHomeDirectory(
+            environment: [String: String],
+            fallback: URL
+        ) -> URL {
+            guard
+                let home = environment["HOME"],
+                !home.isEmpty,
+                (home as NSString).isAbsolutePath
+            else { return fallback }
+            return URL(fileURLWithPath: home, isDirectory: true)
+        }
+
+        func logStartupSelection() {
+            if let invalidXDGStateHome {
+                Ghostty.logger.warning(
+                    "persisted scrollback root ignored invalid_xdg=\(invalidXDGStateHome, privacy: .public)"
+                )
+            }
+
+            let protection = if source == .appGroup {
+                if appGroupProtectionGuaranteed {
+                    "macos15-app-group"
+                } else if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 15 {
+                    "app-group-unnotarized-no-guarantee"
+                } else {
+                    "app-group-no-macos15-guarantee"
+                }
+            } else {
+                "unprotected"
+            }
+            let message = "persisted scrollback root selected source=\(source.rawValue) path=\(url.path) protection=\(protection)"
+            switch diagnosticLevel {
+            case .info:
+                Ghostty.logger.info("\(message, privacy: .public)")
+            case .warning:
+                Ghostty.logger.warning("\(message, privacy: .public)")
+            }
+        }
+
+        private static func legacyDefault(homeDirectory: URL) -> URL {
+            homeDirectory
+                .appendingPathComponent(".local", isDirectory: true)
+                .appendingPathComponent("state", isDirectory: true)
+                .appendingPathComponent("ghostty", isDirectory: true)
+                .appendingPathComponent("session", isDirectory: true)
+        }
+    }
+
     class App: ObservableObject {
         enum Readiness: String {
             case loading, error, ready
@@ -61,6 +237,8 @@ extension Ghostty {
 
             // Create our "runtime" config. The "runtime" is the configuration that ghostty
             // uses to interface with the application runtime environment.
+            let persistedScrollbackRoot = PersistedScrollbackRoot.current()
+            persistedScrollbackRoot.logStartupSelection()
             var runtime_cfg = ghostty_runtime_config_s(
                 userdata: Unmanaged.passUnretained(self).toOpaque(),
                 supports_selection_clipboard: true,
@@ -87,7 +265,15 @@ extension Ghostty {
             )
 
             // Create the ghostty app.
-            guard let app = ghostty_app_new(&runtime_cfg, config.config) else {
+            let app: ghostty_app_t? = if let runtimeURL = persistedScrollbackRoot.runtimeURL {
+                runtimeURL.path.withCString { root in
+                    runtime_cfg.persisted_scrollback_root = root
+                    return ghostty_app_new(&runtime_cfg, config.config)
+                }
+            } else {
+                ghostty_app_new(&runtime_cfg, config.config)
+            }
+            guard let app else {
                 logger.critical("ghostty_app_new failed")
                 readiness = .error
                 return

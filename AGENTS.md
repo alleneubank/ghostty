@@ -103,3 +103,38 @@ the version via ldflags (or the shipped `package.json`), never a source
 edit for build config. `--publish` is the human boundary. The operator
 gist "Releasing a fork on GitHub for mise + Nix overlays" has the
 script and fleet matrix.
+
+### Fork-local macOS notarization
+
+`ReleaseLocal` dogfood builds automatically notarize when
+`GHOSTTY_NOTARY_PROFILE` names a Notary service Keychain profile. The profile
+name is only a local selector; the Apple credential remains in Keychain and
+never enters git, environment values, command arguments, or logs. Notary
+profiles are scoped to the Apple team rather than a bundle ID, so an existing
+Team `H93YRR23HH` profile such as `sox-notary` may be selected directly without
+copying or extracting its opaque Keychain credential. `--notarize` forces
+submission and defaults to `ghostty-notary` when the selector is unset;
+`--no-notarize` explicitly skips submission.
+
+Create and validate the profile interactively once per build Mac:
+
+```bash
+xcrun notarytool store-credentials ghostty-notary
+xcrun notarytool history --keychain-profile ghostty-notary
+```
+
+`.envrc` loads the ignored `.env.local` with `dotenv_if_exists`. Use it only
+for non-secret selectors when a different profile name is required:
+
+```dotenv
+GHOSTTY_NOTARY_PROFILE=ghostty-notary
+```
+
+This host reuses the existing team profile with
+`GHOSTTY_NOTARY_PROFILE=sox-notary` in `.env.local`.
+
+Keep passwords, API keys, and private-key bytes out of `.env.local`; configure
+them only through `notarytool store-credentials`. With the profile selector
+set, `./build-local.sh` signs, submits, staples, and verifies the protected
+dogfood app by default. `.envrc.local` remains available for shell-syntax
+overrides.

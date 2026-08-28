@@ -27,6 +27,9 @@ quit — not a second cell/page format.
   alternate frame is ordinary primary scrollback, not a live TUI.
 - **Observability** — a skipped or failed publish is diagnosable from
   structured logs without re-running.
+- **Storage boundary** — signed and notarized ReleaseLocal snapshots use the selected App
+  Group root, while explicit XDG and non-ReleaseLocal builds remain visibly
+  unprotected by design (REQ-SNAPSHOT-048..055).
 
 ## Floors
 
@@ -38,11 +41,16 @@ quit — not a second cell/page format.
 | Crash safety | Existing interrupted-publish / manifest-commit tests stay green. Dual slots or write-temp-rename of one FINISH blob both satisfy the floor. |
 | Restore product | `ready restore flattens alternate screen into primary scrollback` and `flattened alternate history remains newer than the disk watermark` stay green. Flatten happens at capture or as committed PAGEs, not as live pages the next checkpoint must special-case. |
 | Observability | Failures log `err={}` / `phase=` / `reason=` (ghostty-code-patterns). A publish skip is visible without a debugger. |
+| Storage boundary | Zig root-isolation/ownership tests and Swift resolver tests pass. A Developer ID-signed, hardened, notarized, and stapled ReleaseLocal app reports Team `H93YRR23HH`, contains only the declared App Group entitlement/Info identifier and no `get-task-allow`, restores from that group store without touching legacy XDG, and on macOS 15+ a fresh unentitled probe denied any prompt fails to enumerate/read/write the store. |
 
 ## Oracle
 
 - **Pre-ship:** `zig build test -Demit-macos-app=false -Dtest-filter=persisted_scrollback`, `-Dtest-filter="persisted scrollback"`, `-Dtest-filter=persistence`, `-Dtest-filter=snapshot`; `zig build test-lib-vt -Dtest-filter=page_gen` and `-Dtest-filter=vt_feed`. Timed floors: `hyperfine --warmup 2 --runs 6` on `ghostty-bench +persisted-scrollback` against `/tmp/ghostty-persist-bench/ascii-{1m,4m}.vt` with `--terminal-cols=80 --terminal-rows=24 --max-scrollback=67108864`. Maker ≠ judge: the binary and the recorded medians are the oracle, not the implementer's read of a single run.
 - **Post-ship:** dogfood restore after quit; persist warn/error logs on PixelProton. Not a loop floor.
+- **Security gate:** a fresh-context reviewer receives REQ-SNAPSHOT-048..055,
+  the signed-app evidence, and probe source/output. Completion requires no
+  unresolved high-severity finding and a passing live unrelated-app denial;
+  the implementation author is not the reviewer.
 
 ## Never — instant fail
 
@@ -54,6 +62,11 @@ quit — not a second cell/page format.
 - Force-push, open a PR, or cut a release.
 - Weakening a floor, or removing a failing item without a dated waiver Decision and a replacement.
 - Asking the human to lower the bar.
+- Claiming protected storage from an ad-hoc or unnotarized signature, a missing App Group
+  entitlement, an unreadable diagnostic, or a unit test in place of the live
+  macOS access-denial probe.
+- Migrating, deleting, encrypting, or silently falling back from legacy
+  snapshots.
 
 ## Decisions
 
@@ -69,6 +82,13 @@ quit — not a second cell/page format.
 - Cut 3 2× floor holds on `/tmp/ghostty-persist-bench/ascii-4m.vt` (FINISH 30.9 ms vs history-publish 60.2 ms). Epoch/quit writes a FINISH blob. (2026-08-17, provisional — Unit 1 hyperfine)
 - Epoch/quit FINISH publishes a matching PAGE/HISTORY replace. Later checkpoints return to READY + append. READY-only over an empty log remains unpublished (`FinishHistoryDropped`). (2026-08-19, provisional — REQ-SNAPSHOT-046)
 - A macOS surface receives a persistence identity only when AppKit can restore that same UUID. `window-save-state = never` and custom-command windows fail closed until an independent durable identity exists; reloading to `never` revokes persistence for open surfaces. (2026-08-24, provisional — REQ-SNAPSHOT-034)
+- ReleaseLocal selects App Group `H93YRR23HH.com.mitchellh.ghostty.snapshots`
+  after valid explicit XDG precedence; Release and Debug keep legacy behavior.
+  Group failure is functional but loudly unprotected. (2026-08-27, ratified —
+  operator supplied protected-store plan)
+- Snapshot bytes stay unencrypted and legacy XDG stores are not migrated.
+  Unrelated-app denial is the v1 security gate; hostile child commands remain
+  a recorded limitation. (2026-08-27, ratified)
 
 ## Boundary — requires the human
 

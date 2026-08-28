@@ -50,6 +50,14 @@
 	<string></string>
 	<key>GhosttyCommit</key>
 	<string></string>
+	<!--
+	#if GHOSTTY_SNAPSHOT_APP_GROUP_IDENTIFIER
+	-->
+	<key>GhosttySnapshotAppGroupIdentifier</key>
+	<string>H93YRR23HH.com.mitchellh.ghostty.snapshots</string>
+	<!--
+	#endif
+	-->
 	<key>LSEnvironment</key>
 	<dict>
 		<key>GHOSTTY_MAC_LAUNCH_SOURCE</key>
