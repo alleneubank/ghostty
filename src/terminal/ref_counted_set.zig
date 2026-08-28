@@ -329,7 +329,10 @@ pub fn RefCountedSet(
 
                     items[added_id].meta.ref += 1;
 
-                    self.living += 1;
+                    // upsert resolves to an existing live item when the
+                    // value is already present; only a fresh insert
+                    // (ref went 0 -> 1) adds a living item.
+                    if (items[added_id].meta.ref == 1) self.living += 1;
 
                     return if (added_id == id) null else added_id;
                 } else if (ctx.eql(value, items[id].value)) {
@@ -807,4 +810,49 @@ test "iterator visits live entries in ID order" {
     try testing.expectEqual(@as(u32, 33), last_entry.value_ptr.*);
 
     try testing.expect(it.next() == null);
+}
+
+test "addWithId dead id for an existing value keeps living count accurate" {
+    const alloc = testing.allocator;
+    const TestSet = RefCountedSet(
+        u32,
+        u16,
+        u16,
+        struct {
+            pub fn hash(_: *const @This(), value: u32) u64 {
+                return std.hash.int(value);
+            }
+
+            pub fn eql(_: *const @This(), a: u32, b: u32) bool {
+                return a == b;
+            }
+        },
+    );
+
+    const layout: TestSet.Layout = .init(8);
+    const buf = try alloc.alignedAlloc(
+        u8,
+        TestSet.base_align,
+        layout.total_size,
+    );
+    defer alloc.free(buf);
+
+    var set: TestSet = .init(.init(buf), layout, .{});
+    const kept = try set.add(buf, 11);
+    const dead = try set.add(buf, 22);
+    set.release(buf, dead);
+    try testing.expectEqual(@as(usize, 1), set.count());
+
+    // Requesting the dead id for a value that is already live must
+    // resolve to the existing entry without inventing a second living
+    // item.
+    const resolved = try set.addWithId(buf, 11, dead);
+    try testing.expectEqual(kept, resolved.?);
+    try testing.expectEqual(@as(u16, 2), set.refCount(buf, kept));
+    try testing.expectEqual(@as(usize, 1), set.count());
+
+    var it = set.iterator(buf);
+    var live: usize = 0;
+    while (it.next()) |_| live += 1;
+    try testing.expectEqual(set.count(), live);
 }
