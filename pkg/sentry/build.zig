@@ -162,10 +162,12 @@ pub fn build(b: *std.Build) !void {
             }),
 
             .breakpad => {
+                // Local patch lives under pkg/sentry/patches, not the upstream
+                // sentry source tree. Keep root_module API from Zig 0.16 base.
                 lib.root_module.addCSourceFiles(.{
-                    .root = upstream.path(""),
+                    .root = b.path("."),
                     .files = &.{
-                        "src/backends/sentry_backend_breakpad.cpp",
+                        "patches/sentry_backend_breakpad.cpp",
                     },
                     .flags = flags.items,
                 });
