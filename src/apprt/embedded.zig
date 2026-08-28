@@ -31,12 +31,22 @@ const log = std.log.scoped(.embedded_window);
 
 pub const resourcesDir = internal_os.resourcesDir;
 
+fn copyPersistedScrollbackRoot(
+    alloc: Allocator,
+    c_root: ?[*:0]const u8,
+) !?[]u8 {
+    const root = std.mem.sliceTo(c_root orelse return null, 0);
+    if (!std.fs.path.isAbsolute(root)) return error.InvalidPersistedScrollbackRoot;
+    return try alloc.dupe(u8, root);
+}
+
 /// Hourly cleanup owns its loop independently from App so a slow or blocked
 /// filesystem operation can never extend app/surface teardown. App releases
 /// its reference after requesting stop; the detached worker destroys this
 /// state when it eventually observes that request and exits.
 const StaleSessionCleanup = struct {
     alloc: Allocator,
+    persisted_scrollback_root: ?[]u8,
     refs: std.atomic.Value(usize) = .init(1),
     io_impl: std.Io.Threaded,
     loop: xev.Loop,
@@ -46,9 +56,19 @@ const StaleSessionCleanup = struct {
     timer_c: xev.Completion = .{},
     retention_seconds: std.atomic.Value(i64),
 
-    fn create(alloc: Allocator, retention_seconds: i64) !*StaleSessionCleanup {
+    fn create(
+        alloc: Allocator,
+        persisted_scrollback_root: ?[]const u8,
+        retention_seconds: i64,
+    ) !*StaleSessionCleanup {
         const self = try alloc.create(StaleSessionCleanup);
         errdefer alloc.destroy(self);
+
+        const root_copy = try persisted_scrollback.dupeOptional(
+            alloc,
+            persisted_scrollback_root,
+        );
+        errdefer if (root_copy) |root| alloc.free(root);
 
         var io_impl: std.Io.Threaded = .init(alloc, .{});
         errdefer io_impl.deinit();
@@ -62,6 +82,7 @@ const StaleSessionCleanup = struct {
 
         self.* = .{
             .alloc = alloc,
+            .persisted_scrollback_root = root_copy,
             .io_impl = io_impl,
             .loop = loop,
             .stop = stop,
@@ -91,6 +112,7 @@ const StaleSessionCleanup = struct {
         self.stop.deinit();
         self.loop.deinit();
         self.io_impl.deinit();
+        if (self.persisted_scrollback_root) |root| self.alloc.free(root);
         self.alloc.destroy(self);
     }
 
@@ -119,9 +141,10 @@ const StaleSessionCleanup = struct {
 
     fn run(self: *StaleSessionCleanup, reason: []const u8) void {
         log.debug("stale session cleanup reason={s}", .{reason});
-        _ = persisted_scrollback.cleanupRegisteredStaleSessionsGuardedWithIo(
+        persisted_scrollback.cleanupRegisteredStaleSessionsWithIo(
             self.io_impl.io(),
             self.alloc,
+            self.persisted_scrollback_root,
             self.retention_seconds.load(.acquire),
         ) catch |err| {
             log.warn("stale session cleanup failed reason={s} err={}", .{ reason, err });
@@ -240,6 +263,10 @@ pub const App = struct {
 
         /// Close the current surface given by this function.
         close_surface: ?*const fn (SurfaceUD, bool) callconv(.c) void = null,
+
+        /// Optional absolute root for persisted scrollback session stores.
+        /// The C pointer is borrowed only during `ghostty_app_new`.
+        persisted_scrollback_root: ?[*:0]const u8 = null,
     };
 
     /// This is the key event sent for ghostty_surface_key and
@@ -280,6 +307,9 @@ pub const App = struct {
     };
 
     core_app: *CoreApp,
+    /// Retained independently because `ghostty_app_free` destroys CoreApp
+    /// before terminating this runtime wrapper.
+    alloc: Allocator,
     opts: Options,
     /// The keyboard layout keymap. This is lazily initialized on first
     /// use because creating it requires talking to the text input
@@ -287,6 +317,7 @@ pub const App = struct {
     /// slow (multiple milliseconds). It is only needed once keyboard
     /// events start flowing, at which point the system is warm.
     keymap: ?input.Keymap,
+    persisted_scrollback_root: ?[]u8,
     stale_session_cleanup: ?*StaleSessionCleanup,
 
     /// The configuration for the app. This is owned by this structure.
@@ -303,8 +334,15 @@ pub const App = struct {
         var config_clone = try config.clone(alloc);
         errdefer config_clone.deinit();
 
+        const persisted_scrollback_root = try copyPersistedScrollbackRoot(
+            alloc,
+            opts.persisted_scrollback_root,
+        );
+        errdefer if (persisted_scrollback_root) |root| alloc.free(root);
+
         const stale_session_cleanup = try StaleSessionCleanup.create(
             std.heap.c_allocator,
+            persisted_scrollback_root,
             persisted_scrollback.retentionSecondsFromDays(
                 config.@"scrollback-persist-retention-days",
             ),
@@ -313,11 +351,16 @@ pub const App = struct {
             stale_session_cleanup.requestStop();
             stale_session_cleanup.release();
         }
+        var owned_opts = opts;
+        // Never retain the embedder's borrowed C string in the options copy.
+        owned_opts.persisted_scrollback_root = null;
         self.* = .{
             .core_app = core_app,
+            .alloc = alloc,
             .config = config_clone,
-            .opts = opts,
+            .opts = owned_opts,
             .keymap = null,
+            .persisted_scrollback_root = persisted_scrollback_root,
             .stale_session_cleanup = stale_session_cleanup,
         };
     }
@@ -330,6 +373,8 @@ pub const App = struct {
         }
         if (self.keymap) |*v| v.deinit();
         self.config.deinit();
+        if (self.persisted_scrollback_root) |root| self.alloc.free(root);
+        self.persisted_scrollback_root = null;
     }
 
     /// Returns true if there are any global keybinds in the configuration.
@@ -821,7 +866,10 @@ pub const Surface = struct {
             app.core_app,
             app,
             self,
-            .{ .session_id = session_id },
+            .{
+                .session_id = session_id,
+                .persisted_scrollback_root = app.persisted_scrollback_root,
+            },
         );
         errdefer self.core_surface.deinit();
 
@@ -2862,6 +2910,90 @@ test "ghostty.h surface config has surface_uuid for session identity" {
     try testing.expect(!@hasDecl(c, "ghostty_surface_export_snapshot"));
 }
 
+test "runtime config validates and copies persisted scrollback root" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    try testing.expectEqual(
+        @as(?[]u8, null),
+        try copyPersistedScrollbackRoot(alloc, null),
+    );
+    try testing.expectError(
+        error.InvalidPersistedScrollbackRoot,
+        copyPersistedScrollbackRoot(alloc, "relative/session"),
+    );
+
+    var source = [_:0]u8{ '/', 't', 'm', 'p', '/', 's', 'e', 's', 's', 'i', 'o', 'n' };
+    const copied = (try copyPersistedScrollbackRoot(alloc, &source)).?;
+    defer alloc.free(copied);
+    source[1] = 'X';
+    try testing.expectEqualStrings("/tmp/session", copied);
+
+    const c = @import("ghostty.h");
+    try testing.expect(@hasField(c.ghostty_runtime_config_s, "persisted_scrollback_root"));
+}
+
+test "cleanup worker owns root after app teardown" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io_ = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io_, ".", alloc);
+    defer alloc.free(root);
+    const borrowed_root = try alloc.dupe(u8, root);
+
+    const session_path = try persisted_scrollback.sessionDirPath(
+        alloc,
+        borrowed_root,
+        "cleanup-lifetime",
+    );
+    defer alloc.free(session_path);
+    _ = try persisted_scrollback.publish(session_path, .{
+        .manifest = .{ .generation = 1, .cols = 10, .rows = 3 },
+        .ready = "ready",
+        .history_primary = .{ .replace = "history" },
+    });
+
+    const cleanup = try StaleSessionCleanup.create(
+        std.heap.c_allocator,
+        borrowed_root,
+        -1,
+    );
+    cleanup.retain();
+    alloc.free(borrowed_root);
+
+    // Simulate App teardown immediately. The worker must finish its startup
+    // scan using only its independent root copy before observing stop.
+    cleanup.requestStop();
+    cleanup.release();
+
+    var removed = false;
+    for (0..1_000) |_| {
+        std.Io.Dir.accessAbsolute(io_, session_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                removed = true;
+                break;
+            },
+            else => return err,
+        };
+        try std.Io.sleep(io_, .fromMilliseconds(1), .awake);
+    }
+    try testing.expect(removed);
+
+    var worker_exited = false;
+    for (0..1_000) |_| {
+        if (cleanup.refs.load(.acquire) == 1) {
+            worker_exited = true;
+            break;
+        }
+        try std.Io.sleep(io_, .fromMilliseconds(1), .awake);
+    }
+    try testing.expect(worker_exited);
+    cleanup.release();
+}
+
 test "persisted session identity is macOS only" {
     const uuid: [*:0]const u8 = "surface-uuid";
     try std.testing.expectEqualStrings(
@@ -2876,21 +3008,33 @@ test "persisted session identity is macOS only" {
 
 test "app wrapper outlives core surface teardown" {
     const FakeState = struct {
+        alloc: Allocator,
+        owned_runtime_bytes: ?[]u8,
         wrapper_destroyed: bool = false,
+        core_destroyed: bool = false,
         core_observed_destroyed_wrapper: bool = false,
+        runtime_observed_destroyed_core: bool = false,
 
         fn destroyCore(self: *@This()) void {
             self.core_observed_destroyed_wrapper = self.wrapper_destroyed;
+            self.core_destroyed = true;
         }
 
-        fn terminateRuntime(_: *@This()) void {}
+        fn terminateRuntime(self: *@This()) void {
+            self.runtime_observed_destroyed_core = self.core_destroyed;
+            if (self.owned_runtime_bytes) |bytes| self.alloc.free(bytes);
+            self.owned_runtime_bytes = null;
+        }
 
         fn destroyWrapper(self: *@This()) void {
             self.wrapper_destroyed = true;
         }
     };
 
-    var state: FakeState = .{};
+    var state: FakeState = .{
+        .alloc = std.testing.allocator,
+        .owned_runtime_bytes = try std.testing.allocator.dupe(u8, "root"),
+    };
     destroyAppOwnedState(
         &state,
         FakeState.destroyCore,
@@ -2898,6 +3042,8 @@ test "app wrapper outlives core surface teardown" {
         FakeState.destroyWrapper,
     );
     try std.testing.expect(!state.core_observed_destroyed_wrapper);
+    try std.testing.expect(state.runtime_observed_destroyed_core);
+    try std.testing.expectEqual(@as(?[]u8, null), state.owned_runtime_bytes);
     try std.testing.expect(state.wrapper_destroyed);
 }
 

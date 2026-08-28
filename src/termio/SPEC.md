@@ -108,6 +108,9 @@ inside a sequence.
 - REQ-SNAPSHOT-045: Committed history is one or more GHOSTSNP HISTORY sequences (HISTORY + PAGE newest→oldest). Restore applies pages inside each sequence in that codec order with no PAGE-offset reverse. Multiple appended sequences are oldest-batch-first on disk so append stays O(new pages) and does not reread the committed file (REQ-SNAPSHOT-020, REQ-SNAPSHOT-030); restore applies the newest sequence first. A history epoch stays geometry-homogeneous (REQ-SNAPSHOT-025).
 - REQ-SNAPSHOT-046: Reflow, geometry change, invalidate, over-limit, and quit write one complete GHOSTSNP snapshot through FINISH into the inactive ready slot **and** a matching HISTORY replace into the history file (capped to the persist byte limit). Dual slots or write-temp-rename of that blob both satisfy crash-safety (REQ-SNAPSHOT-028). Restore of an epoch/quit blob uses `snapshot.decode` / `decodeExact` through FINISH and ignores the history file. Later checkpoints return to READY + append. A READY-only publish must not replace a committed FINISH ready slot while the resulting history file is empty (`FinishHistoryDropped`). A skipped or failed FINISH publish leaves the prior generation loadable (REQ-SNAPSHOT-026).
 - REQ-SNAPSHOT-047: Capture must publish the stream continuation that reproduces the live parser state. `ContinuationUnavailable`, writer failure, or allocation failure aborts that capture and leaves the prior generation loadable; capture may encode `.ground` only when continuation tracking reports an empty suffix.
+- REQ-SNAPSHOT-048: `ghostty_runtime_config_s` may supply `persisted_scrollback_root` as an absolute, null-terminated path borrowed only for `ghostty_app_new`. Zig rejects a non-absolute supplied path, copies an accepted path before returning across the C boundary, and preserves ambient XDG/default behavior when the field is `NULL`.
+- REQ-SNAPSHOT-049: The selected persistence root is explicit app/surface/termio context for restore, save, active-session registration, writer leases, and stale cleanup. `Termio` retains its own root copy even while persistence is disabled so a later config reload enables the same store. The detached cleanup worker owns an independent copy that remains valid after App teardown. No persistence root is stored in new process-global state or installed through environment mutation.
+- REQ-SNAPSHOT-054: Persistence ownership is scoped by `(root, case-insensitive session id)`. Equal session ids in distinct roots do not block, restore, write, lease, or clean one another; aliases within one root still fail closed.
 
 ## Invariants
 
@@ -155,6 +158,8 @@ inside a sequence.
 - Required history rewrite must not demote to append onto a pre-reflow log (would splice incompatible geometries).
 - Session store ownership is claimed before load and held until persisted state is released; a failed claim disables persistence for that surface without touching the contested store.
 - Cleanup claims the same lease before deleting and never holds the in-process registry mutex over filesystem work.
+- A custom persistence root is absolute, immutable for the lifetime of each App/Termio/cleanup owner, and never recovered from a dangling embedder pointer.
+- Root selection changes placement and access control only; snapshot bytes and publish semantics are identical across roots.
 
 ## Decisions
 
@@ -226,6 +231,8 @@ inside a sequence.
 - [ ] Oversized READY state fails within its allocation cap and does not retry until the terminal generation changes.
 - [ ] Cleanup ownership excludes a new surface through the complete check/delete interval and refuses recursive residue.
 - [ ] Full App mailboxes, stalled Flatpak startup, and native children that ignore graceful shutdown cannot make surface teardown wait indefinitely or abandon child ownership.
+- [ ] The C boundary rejects a relative custom root, copies an absolute root during `ghostty_app_new`, and leaves `NULL` embedders on existing XDG behavior.
+- [ ] Restore, save, active ownership, leases, and cleanup remain isolated between two explicit roots; the detached cleanup worker still uses its owned root after App teardown releases its copy.
 
 ## Test Traceability
 
@@ -256,6 +263,7 @@ inside a sequence.
 - REQ-SNAPSHOT-045: `persisted scrollback history encode is a HISTORY sequence newest first`, `persisted scrollback restore applies HISTORY without reversing PAGE offsets`, `persisted scrollback append HISTORY then restore keeps newest near active`, and `interrupted history append retries from the committed prefix`
 - REQ-SNAPSHOT-046: `persisted scrollback epoch encode is a FINISH snapshot`, `persisted scrollback restore uses decodeExact for a FINISH ready slot`, `FINISH capture includes a matching HISTORY replace`, `publish refuses READY-only successor of a FINISH slot`, `publish allows READY-only successor of FINISH when PAGE log is populated`, `publish allows READY-only successor of a viewport-only FINISH`, `publish aborts when FINISH successor cannot classify the committed ready`, `publish aborts when committed ready framing cannot be classified`, `FINISH then FINISH successor restore keeps history pages`, `persisted scrollback checkpoint after FINISH returns to READY when the PAGE log is populated`, and `persisted scrollback FINISH capture is not history-pending when the live watermark matches`
 - REQ-SNAPSHOT-047: `persisted capture rejects unavailable continuation state`
+- REQ-SNAPSHOT-048/049/054: C boundary root validation/copy tests; `custom roots isolate session paths ownership leases and cleanup`; `cleanup worker owns root after app teardown`
 
 ## Risk
 

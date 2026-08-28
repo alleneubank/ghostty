@@ -61,7 +61,6 @@ const session_lock_namespace = ".locks";
 const session_cleanup_namespace = ".cleanup";
 const write_telemetry_report_interval_seconds: i64 = 60;
 
-var stale_session_cleanup_running: std.atomic.Value(bool) = .init(false);
 var write_telemetry_bytes: std.atomic.Value(u64) = .init(0);
 var write_telemetry_last_report_timestamp: std.atomic.Value(i64) = .init(0);
 var write_telemetry_active_sessions: std.atomic.Value(usize) = .init(0);
@@ -298,6 +297,7 @@ const RegisteredSessionOwner = enum {
 };
 
 const RegisteredSession = struct {
+    root: []u8,
     id: []u8,
     owner: RegisteredSessionOwner,
 };
@@ -311,40 +311,61 @@ fn sessionIdsEqual(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }
 
-fn registeredSessionIndexLocked(session_id: []const u8) ?usize {
+fn registeredSessionIndexLocked(root: []const u8, session_id: []const u8) ?usize {
     for (registered_sessions.items, 0..) |registered, index| {
-        if (sessionIdsEqual(registered.id, session_id)) return index;
+        if (std.mem.eql(u8, registered.root, root) and
+            sessionIdsEqual(registered.id, session_id)) return index;
     }
     return null;
 }
 
-fn registerSessionId(session_id: []const u8, owner: RegisteredSessionOwner) !void {
+fn registerSessionId(
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+    owner: RegisteredSessionOwner,
+) !void {
     const gpa = std.heap.page_allocator;
+    const root = try sessionBaseDir(gpa, persisted_scrollback_root);
+    defer gpa.free(root);
     registered_sessions_mu.lockUncancelable(ioContext());
     defer registered_sessions_mu.unlock(ioContext());
-    if (registeredSessionIndexLocked(session_id)) |index| {
+    if (registeredSessionIndexLocked(root, session_id)) |index| {
         return if (registered_sessions.items[index].owner == .cleanup and owner == .surface)
             error.SessionCleanupInProgress
         else
             error.SessionAlreadyActive;
     }
 
-    const copy = try gpa.dupe(u8, session_id);
-    registered_sessions.append(gpa, .{ .id = copy, .owner = owner }) catch {
-        gpa.free(copy);
+    const root_copy = try gpa.dupe(u8, root);
+    errdefer gpa.free(root_copy);
+    const id_copy = try gpa.dupe(u8, session_id);
+    registered_sessions.append(gpa, .{
+        .root = root_copy,
+        .id = id_copy,
+        .owner = owner,
+    }) catch {
+        gpa.free(id_copy);
         return error.OutOfMemory;
     };
     if (owner == .surface)
         _ = write_telemetry_active_sessions.fetchAdd(1, .monotonic);
 }
 
-fn unregisterSessionId(session_id: []const u8, owner: RegisteredSessionOwner) void {
+fn unregisterSessionId(
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+    owner: RegisteredSessionOwner,
+) void {
+    const gpa = std.heap.page_allocator;
+    const root = sessionBaseDir(gpa, persisted_scrollback_root) catch return;
+    defer gpa.free(root);
     registered_sessions_mu.lockUncancelable(ioContext());
     defer registered_sessions_mu.unlock(ioContext());
-    const index = registeredSessionIndexLocked(session_id) orelse return;
+    const index = registeredSessionIndexLocked(root, session_id) orelse return;
     if (registered_sessions.items[index].owner != owner) return;
 
     const removed = registered_sessions.swapRemove(index);
+    gpa.free(removed.root);
     std.heap.page_allocator.free(removed.id);
     if (owner == .surface) {
         const previous = write_telemetry_active_sessions.fetchSub(1, .monotonic);
@@ -352,18 +373,22 @@ fn unregisterSessionId(session_id: []const u8, owner: RegisteredSessionOwner) vo
     }
 }
 
-pub fn registerActiveSessionId(session_id: []const u8) !void {
-    try registerSessionId(session_id, .surface);
+pub fn registerActiveSessionId(
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+) !void {
+    try registerSessionId(persisted_scrollback_root, session_id, .surface);
 }
 
 pub fn registerActiveSessionIdRetrying(
+    persisted_scrollback_root: ?[]const u8,
     session_id: []const u8,
     attempt_count: usize,
     retry_delay_ms: i64,
 ) !void {
     std.debug.assert(attempt_count > 0);
     for (0..attempt_count) |attempt| {
-        return registerActiveSessionId(session_id) catch |err| switch (err) {
+        return registerActiveSessionId(persisted_scrollback_root, session_id) catch |err| switch (err) {
             error.SessionCleanupInProgress => {
                 if (attempt + 1 == attempt_count) return err;
                 try std.Io.sleep(
@@ -379,20 +404,34 @@ pub fn registerActiveSessionIdRetrying(
     unreachable;
 }
 
-pub fn unregisterActiveSessionId(session_id: []const u8) void {
-    unregisterSessionId(session_id, .surface);
+pub fn unregisterActiveSessionId(
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+) void {
+    unregisterSessionId(persisted_scrollback_root, session_id, .surface);
 }
 
-fn registerCleanupSessionId(session_id: []const u8) !void {
-    try registerSessionId(session_id, .cleanup);
+fn registerCleanupSessionId(
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+) !void {
+    try registerSessionId(persisted_scrollback_root, session_id, .cleanup);
 }
 
-fn unregisterCleanupSessionId(session_id: []const u8) void {
-    unregisterSessionId(session_id, .cleanup);
+fn unregisterCleanupSessionId(
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+) void {
+    unregisterSessionId(persisted_scrollback_root, session_id, .cleanup);
 }
 
 /// Caller owns the returned slice and each inner string (`alloc`).
-pub fn snapshotRegisteredSessionIds(alloc: Allocator) Allocator.Error![]const []const u8 {
+pub fn snapshotRegisteredSessionIds(
+    alloc: Allocator,
+    persisted_scrollback_root: ?[]const u8,
+) ![]const []const u8 {
+    const root = try sessionBaseDir(alloc, persisted_scrollback_root);
+    defer alloc.free(root);
     registered_sessions_mu.lockUncancelable(ioContext());
     defer registered_sessions_mu.unlock(ioContext());
     var out: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -402,7 +441,8 @@ pub fn snapshotRegisteredSessionIds(alloc: Allocator) Allocator.Error![]const []
     }
     try out.ensureTotalCapacity(alloc, registered_sessions.items.len);
     for (registered_sessions.items) |registered| {
-        if (registered.owner != .surface) continue;
+        if (registered.owner != .surface or
+            !std.mem.eql(u8, registered.root, root)) continue;
         const copy = try alloc.dupe(u8, registered.id);
         out.appendAssumeCapacity(copy);
     }
@@ -1467,8 +1507,16 @@ pub fn isValidSessionId(session_id: []const u8) bool {
     return true;
 }
 
-pub fn sessionDirPath(alloc: Allocator, session_id: []const u8) ![]u8 {
+pub fn sessionDirPath(
+    alloc: Allocator,
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+) ![]u8 {
     if (!isValidSessionId(session_id)) return error.InvalidSessionId;
+    if (persisted_scrollback_root) |root| {
+        if (!std.fs.path.isAbsolute(root)) return error.InvalidPersistedScrollbackRoot;
+        return try std.fs.path.join(alloc, &.{ root, session_id });
+    }
     if (envGet("XDG_STATE_HOME")) |xdg| {
         if (xdg.len > 0 and std.fs.path.isAbsolute(xdg)) return try std.fs.path.join(alloc, &.{
             xdg, "ghostty", "session", session_id,
@@ -1496,7 +1544,14 @@ pub fn ensureSessionDir(session_dir: []const u8) !void {
     try secureDirectory(&dir);
 }
 
-fn sessionBaseDir(alloc: Allocator) ![]u8 {
+fn sessionBaseDir(
+    alloc: Allocator,
+    persisted_scrollback_root: ?[]const u8,
+) ![]u8 {
+    if (persisted_scrollback_root) |root| {
+        if (!std.fs.path.isAbsolute(root)) return error.InvalidPersistedScrollbackRoot;
+        return try alloc.dupe(u8, root);
+    }
     if (envGet("XDG_STATE_HOME")) |xdg| {
         if (xdg.len > 0 and std.fs.path.isAbsolute(xdg)) return try std.fs.path.join(alloc, &.{
             xdg, "ghostty", "session",
@@ -1519,10 +1574,14 @@ pub fn sessionIdIsActive(session_id: []const u8, active_session_ids: []const []c
 /// Acquire the cross-process writer lease for a session id. The lock file
 /// lives in a dedicated namespace so short-lived session leases cannot consume
 /// the bounded transcript-directory cleanup scan.
-pub fn acquireSessionLock(alloc: Allocator, session_id: []const u8) !std.Io.File {
+pub fn acquireSessionLock(
+    alloc: Allocator,
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+) !std.Io.File {
     if (!isValidSessionId(session_id)) return error.InvalidSessionId;
 
-    const base = try sessionBaseDir(alloc);
+    const base = try sessionBaseDir(alloc, persisted_scrollback_root);
     defer alloc.free(base);
     try ensureSessionDir(base);
 
@@ -1560,6 +1619,7 @@ pub fn acquireSessionLock(alloc: Allocator, session_id: []const u8) !std.Io.File
 /// recheck. The bound still fails fast for a genuinely active other process.
 pub fn acquireSessionLockRetrying(
     alloc: Allocator,
+    persisted_scrollback_root: ?[]const u8,
     session_id: []const u8,
     attempt_count: usize,
     retry_delay_ms: i64,
@@ -1567,7 +1627,7 @@ pub fn acquireSessionLockRetrying(
     std.debug.assert(attempt_count > 0);
 
     for (0..attempt_count) |attempt| {
-        return acquireSessionLock(alloc, session_id) catch |err| switch (err) {
+        return acquireSessionLock(alloc, persisted_scrollback_root, session_id) catch |err| switch (err) {
             error.SessionAlreadyActive => {
                 if (attempt + 1 == attempt_count) return err;
                 try std.Io.sleep(
@@ -1672,10 +1732,11 @@ fn resumeCleanupTombstones(
 
 pub fn cleanupStaleSessions(
     alloc: Allocator,
+    persisted_scrollback_root: ?[]const u8,
     retention_seconds: i64,
     active_session_ids: []const []const u8,
 ) !void {
-    const base = try sessionBaseDir(alloc);
+    const base = try sessionBaseDir(alloc, persisted_scrollback_root);
     defer alloc.free(base);
 
     var dir = std.Io.Dir.openDirAbsolute(ioContext(), base, .{ .iterate = true }) catch |err| switch (err) {
@@ -1719,7 +1780,7 @@ pub fn cleanupStaleSessions(
 
         // Publish local cleanup ownership before filesystem work. A surface
         // that starts in this interval boundedly retries this transient marker.
-        registerCleanupSessionId(entry.name) catch |err| switch (err) {
+        registerCleanupSessionId(persisted_scrollback_root, entry.name) catch |err| switch (err) {
             error.SessionAlreadyActive => continue,
             else => {
                 log.warn(
@@ -1729,11 +1790,15 @@ pub fn cleanupStaleSessions(
                 continue;
             },
         };
-        defer unregisterCleanupSessionId(entry.name);
+        defer unregisterCleanupSessionId(persisted_scrollback_root, entry.name);
 
         // The file lease closes the equivalent ownership race against writers
         // and cleanup workers in other Ghostty processes.
-        const session_lock = acquireSessionLock(alloc, entry.name) catch |err| switch (err) {
+        const session_lock = acquireSessionLock(
+            alloc,
+            persisted_scrollback_root,
+            entry.name,
+        ) catch |err| switch (err) {
             error.SessionAlreadyActive => continue,
             else => {
                 log.warn(
@@ -1837,32 +1902,32 @@ pub fn cleanupStaleSessions(
     }
 }
 
-pub fn cleanupStaleSessionsGuarded(
-    alloc: Allocator,
-    retention_seconds: i64,
-    active_session_ids: []const []const u8,
-) !bool {
-    if (stale_session_cleanup_running.swap(true, .acq_rel)) return false;
-    defer stale_session_cleanup_running.store(false, .release);
-    try cleanupStaleSessions(alloc, retention_seconds, active_session_ids);
-    return true;
-}
-
 /// Snapshot the live registry and run cleanup under one independently owned
 /// IO implementation. Detached workers must not touch Ghostty's global IO
-/// before or during the filesystem scan.
-pub fn cleanupRegisteredStaleSessionsGuardedWithIo(
+/// before or during the filesystem scan. Each worker has a thread-local IO
+/// override, while session registry and file leases coordinate same-root
+/// work without suppressing cleanup for independent roots.
+pub fn cleanupRegisteredStaleSessionsWithIo(
     io_: std.Io,
     alloc: Allocator,
+    persisted_scrollback_root: ?[]const u8,
     retention_seconds: i64,
-) !bool {
+) !void {
     std.debug.assert(io_context_override == null);
     io_context_override = io_;
     defer io_context_override = null;
 
-    const active_session_ids = try snapshotRegisteredSessionIds(alloc);
+    const active_session_ids = try snapshotRegisteredSessionIds(
+        alloc,
+        persisted_scrollback_root,
+    );
     defer freeSessionIdSnapshot(alloc, active_session_ids);
-    return cleanupStaleSessionsGuarded(alloc, retention_seconds, active_session_ids);
+    try cleanupStaleSessions(
+        alloc,
+        persisted_scrollback_root,
+        retention_seconds,
+        active_session_ids,
+    );
 }
 
 pub fn dupeOptional(alloc: Allocator, value: ?[]const u8) Allocator.Error!?[]u8 {
@@ -4192,9 +4257,87 @@ test "sessionDirPath uses XDG_STATE_HOME" {
     var environment = try TestEnvironmentGuard.init(alloc, testing.io);
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", "/tmp/ghostty-test-state", 1);
-    const path = try sessionDirPath(alloc, "sid-1");
+    const path = try sessionDirPath(alloc, null, "sid-1");
     defer alloc.free(path);
     try testing.expectEqualStrings("/tmp/ghostty-test-state/ghostty/session/sid-1", path);
+}
+
+test "custom roots isolate session paths ownership leases and cleanup" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io_ = testing.io;
+
+    var first_tmp = testing.tmpDir(.{});
+    defer first_tmp.cleanup();
+    var second_tmp = testing.tmpDir(.{});
+    defer second_tmp.cleanup();
+    const first_root = try first_tmp.dir.realPathFileAlloc(io_, ".", alloc);
+    defer alloc.free(first_root);
+    const second_root = try second_tmp.dir.realPathFileAlloc(io_, ".", alloc);
+    defer alloc.free(second_root);
+
+    const first_path = try sessionDirPath(alloc, first_root, "shared-surface");
+    defer alloc.free(first_path);
+    const second_path = try sessionDirPath(alloc, second_root, "shared-surface");
+    defer alloc.free(second_path);
+    try testing.expect(!std.mem.eql(u8, first_path, second_path));
+
+    _ = try publish(first_path, .{
+        .manifest = .{ .generation = 1, .cols = 10, .rows = 3 },
+        .ready = "first-root-ready",
+        .history_primary = .{ .replace = "" },
+    });
+    _ = try publish(second_path, .{
+        .manifest = .{ .generation = 2, .cols = 12, .rows = 4 },
+        .ready = "second-root-ready",
+        .history_primary = .{ .replace = "" },
+    });
+
+    var first_loaded = try load(alloc, first_path, .{ .history = 1024 });
+    defer first_loaded.deinit(alloc);
+    var second_loaded = try load(alloc, second_path, .{ .history = 1024 });
+    defer second_loaded.deinit(alloc);
+    try testing.expectEqualStrings("first-root-ready", first_loaded.ready_bytes);
+    try testing.expectEqualStrings("second-root-ready", second_loaded.ready_bytes);
+
+    try registerActiveSessionId(first_root, "shared-surface");
+    defer unregisterActiveSessionId(first_root, "shared-surface");
+    try registerActiveSessionId(second_root, "shared-surface");
+    defer unregisterActiveSessionId(second_root, "shared-surface");
+
+    const first_lease = try acquireSessionLock(alloc, first_root, "shared-surface");
+    defer releaseSessionLock(first_lease);
+    const second_lease = try acquireSessionLock(alloc, second_root, "shared-surface");
+    defer releaseSessionLock(second_lease);
+
+    const stale_first_path = try sessionDirPath(alloc, first_root, "stale-only-first");
+    defer alloc.free(stale_first_path);
+    const stale_second_path = try sessionDirPath(alloc, second_root, "stale-only-second");
+    defer alloc.free(stale_second_path);
+    _ = try publish(stale_first_path, .{
+        .manifest = .{ .generation = 1, .cols = 10, .rows = 3 },
+        .ready = "ready",
+        .history_primary = .{ .replace = "history" },
+    });
+    _ = try publish(stale_second_path, .{
+        .manifest = .{ .generation = 1, .cols = 10, .rows = 3 },
+        .ready = "ready",
+        .history_primary = .{ .replace = "history" },
+    });
+
+    try cleanupStaleSessions(alloc, first_root, -1, &.{"shared-surface"});
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.accessAbsolute(io_, stale_first_path, .{}),
+    );
+    try std.Io.Dir.accessAbsolute(io_, stale_second_path, .{});
+}
+
+test "custom persistence root must be absolute" {
+    try std.testing.expectError(
+        error.InvalidPersistedScrollbackRoot,
+        sessionDirPath(std.testing.allocator, "relative/session", "surface"),
+    );
 }
 
 test "stale cleanup preserves unrecognized session layouts" {
@@ -4218,7 +4361,7 @@ test "stale cleanup preserves unrecognized session layouts" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    try cleanupStaleSessions(alloc, 0, &.{});
+    try cleanupStaleSessions(alloc, null, 0, &.{});
     try tmp.dir.access(io_, "ghostty/session/legacy-surface/screen", .{});
 }
 
@@ -4247,7 +4390,7 @@ test "stale cleanup preserves unsupported manifest versions" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    try cleanupStaleSessions(alloc, 0, &.{});
+    try cleanupStaleSessions(alloc, null, 0, &.{});
     try tmp.dir.access(io_, "ghostty/session/future-surface/manifest", .{});
 }
 
@@ -4255,12 +4398,12 @@ test "active session registry tracks registered ids" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
-    try registerActiveSessionId("surface-a");
-    defer unregisterActiveSessionId("surface-a");
-    try registerActiveSessionId("surface-b");
-    defer unregisterActiveSessionId("surface-b");
+    try registerActiveSessionId(null, "surface-a");
+    defer unregisterActiveSessionId(null, "surface-a");
+    try registerActiveSessionId(null, "surface-b");
+    defer unregisterActiveSessionId(null, "surface-b");
 
-    const snap = try snapshotRegisteredSessionIds(alloc);
+    const snap = try snapshotRegisteredSessionIds(alloc, null);
     defer freeSessionIdSnapshot(alloc, snap);
     try testing.expect(sessionIdIsActive("surface-a", snap));
     try testing.expect(sessionIdIsActive("surface-b", snap));
@@ -4268,7 +4411,7 @@ test "active session registry tracks registered ids" {
 
     try testing.expectError(
         error.SessionAlreadyActive,
-        registerActiveSessionId("SURFACE-A"),
+        registerActiveSessionId(null, "SURFACE-A"),
     );
 }
 
@@ -4285,11 +4428,12 @@ test "registered stale cleanup uses one explicit IO context" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    try testing.expect(try cleanupRegisteredStaleSessionsGuardedWithIo(
+    try cleanupRegisteredStaleSessionsWithIo(
         testing.io,
         alloc,
+        null,
         0,
-    ));
+    );
 }
 
 test "session writer lease rejects case aliases until release" {
@@ -4305,14 +4449,14 @@ test "session writer lease rejects case aliases until release" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    const first = try acquireSessionLock(alloc, "surface-lock");
+    const first = try acquireSessionLock(alloc, null, "surface-lock");
     try testing.expectError(
         error.SessionAlreadyActive,
-        acquireSessionLock(alloc, "SURFACE-LOCK"),
+        acquireSessionLock(alloc, null, "SURFACE-LOCK"),
     );
     releaseSessionLock(first);
 
-    const after_release = try acquireSessionLock(alloc, "SURFACE-LOCK");
+    const after_release = try acquireSessionLock(alloc, null, "SURFACE-LOCK");
     releaseSessionLock(after_release);
 }
 
@@ -4329,7 +4473,7 @@ test "session writer lease retries a transient cleanup owner" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    const cleanup_lease = try acquireSessionLock(alloc, "surface-race");
+    const cleanup_lease = try acquireSessionLock(alloc, null, "surface-race");
     const Release = struct {
         fn run(file: std.Io.File) void {
             std.Io.sleep(
@@ -4345,6 +4489,7 @@ test "session writer lease retries a transient cleanup owner" {
 
     const writer_lease = try acquireSessionLockRetrying(
         alloc,
+        null,
         "surface-race",
         50,
         1,
@@ -4365,7 +4510,7 @@ test "stale cleanup preserves a store leased by another process" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    const session_path = try sessionDirPath(alloc, "leased-surface");
+    const session_path = try sessionDirPath(alloc, null, "leased-surface");
     defer alloc.free(session_path);
     _ = try publish(session_path, .{
         .manifest = .{ .generation = 1, .cols = 10, .rows = 3 },
@@ -4373,9 +4518,9 @@ test "stale cleanup preserves a store leased by another process" {
         .history_primary = .{ .replace = "" },
     });
 
-    const lease = try acquireSessionLock(alloc, "LEASED-SURFACE");
+    const lease = try acquireSessionLock(alloc, null, "LEASED-SURFACE");
     defer releaseSessionLock(lease);
-    try cleanupStaleSessions(alloc, -1, &.{});
+    try cleanupStaleSessions(alloc, null, -1, &.{});
 
     var dir = try openSessionDir(session_path, false);
     defer dir.close(testing.io);
@@ -4398,7 +4543,7 @@ test "stale cleanup repairs retained recognized store permissions" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    const session_path = try sessionDirPath(alloc, "retained-permissions");
+    const session_path = try sessionDirPath(alloc, null, "retained-permissions");
     defer alloc.free(session_path);
     _ = try publish(session_path, .{
         .manifest = .{ .generation = 1, .cols = 10, .rows = 3 },
@@ -4417,7 +4562,7 @@ test "stale cleanup repairs retained recognized store permissions" {
         try file.setPermissions(io_, .fromMode(0o666));
     }
 
-    try cleanupStaleSessions(alloc, std.math.maxInt(i64), &.{});
+    try cleanupStaleSessions(alloc, null, std.math.maxInt(i64), &.{});
 
     try testing.expectEqual(
         @as(u32, 0),
@@ -4436,7 +4581,7 @@ test "stale cleanup repairs retained recognized store permissions" {
 test "cleanup ownership excludes a surface until deletion finishes" {
     const testing = std.testing;
 
-    try registerCleanupSessionId("surface-cleanup-race");
+    try registerCleanupSessionId(null, "surface-cleanup-race");
     const Release = struct {
         fn run() void {
             std.Io.sleep(
@@ -4444,17 +4589,17 @@ test "cleanup ownership excludes a surface until deletion finishes" {
                 .fromMilliseconds(10),
                 .awake,
             ) catch {};
-            unregisterCleanupSessionId("surface-cleanup-race");
+            unregisterCleanupSessionId(null, "surface-cleanup-race");
         }
     };
     const release_thread = try std.Thread.spawn(.{}, Release.run, .{});
     defer release_thread.join();
 
-    try registerActiveSessionIdRetrying("surface-cleanup-race", 50, 1);
-    defer unregisterActiveSessionId("surface-cleanup-race");
+    try registerActiveSessionIdRetrying(null, "surface-cleanup-race", 50, 1);
+    defer unregisterActiveSessionId(null, "surface-cleanup-race");
     try testing.expectError(
         error.SessionAlreadyActive,
-        registerCleanupSessionId("SURFACE-CLEANUP-RACE"),
+        registerCleanupSessionId(null, "SURFACE-CLEANUP-RACE"),
     );
 }
 
@@ -4472,7 +4617,7 @@ test "more than the cleanup scan limit of leases cannot starve stale stores" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    const lease = try acquireSessionLock(alloc, "isolated-lease");
+    const lease = try acquireSessionLock(alloc, null, "isolated-lease");
     defer releaseSessionLock(lease);
 
     var base = try tmp.dir.openDir(io_, "ghostty/session", .{ .iterate = true });
@@ -4486,7 +4631,7 @@ test "more than the cleanup scan limit of leases cannot starve stale stores" {
         file.close(io_);
     }
 
-    const stale_path = try sessionDirPath(alloc, "stale-after-many-leases");
+    const stale_path = try sessionDirPath(alloc, null, "stale-after-many-leases");
     defer alloc.free(stale_path);
     _ = try publish(stale_path, .{
         .manifest = .{ .generation = 1, .cols = 10, .rows = 3 },
@@ -4494,7 +4639,7 @@ test "more than the cleanup scan limit of leases cannot starve stale stores" {
         .history_primary = .{ .replace = "history" },
     });
 
-    try cleanupStaleSessions(alloc, -1, &.{});
+    try cleanupStaleSessions(alloc, null, -1, &.{});
     try testing.expectError(
         error.FileNotFound,
         base.access(io_, "stale-after-many-leases", .{}),
@@ -4515,7 +4660,7 @@ test "stale cleanup refuses recursive residue outside the flat store layout" {
     defer environment.deinit();
     _ = setenv("XDG_STATE_HOME", tmp_base, 1);
 
-    const session_path = try sessionDirPath(alloc, "bounded-delete");
+    const session_path = try sessionDirPath(alloc, null, "bounded-delete");
     defer alloc.free(session_path);
     _ = try publish(session_path, .{
         .manifest = .{ .generation = 1, .cols = 10, .rows = 3 },
@@ -4528,7 +4673,7 @@ test "stale cleanup refuses recursive residue outside the flat store layout" {
         .data = "must not be traversed",
     });
 
-    try cleanupStaleSessions(alloc, -1, &.{});
+    try cleanupStaleSessions(alloc, null, -1, &.{});
     try tmp.dir.access(
         io_,
         "ghostty/session/bounded-delete/residue/deep/unowned",
@@ -4559,7 +4704,7 @@ test "stale cleanup resumes an interrupted owned tombstone without a manifest" {
         .data = "remaining transcript",
     });
 
-    try cleanupStaleSessions(alloc, -1, &.{});
+    try cleanupStaleSessions(alloc, null, -1, &.{});
     try testing.expectError(
         error.FileNotFound,
         tmp.dir.access(

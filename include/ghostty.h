@@ -1092,6 +1092,10 @@ typedef struct {
   ghostty_runtime_confirm_read_clipboard_cb confirm_read_clipboard_cb;
   ghostty_runtime_write_clipboard_cb write_clipboard_cb;
   ghostty_runtime_close_surface_cb close_surface_cb;
+  // Optional absolute base directory for persisted scrollback sessions.
+  // Borrowed only for the duration of ghostty_app_new; Ghostty copies it.
+  // NULL preserves the embedder's existing XDG/default state behavior.
+  const char* persisted_scrollback_root;
 } ghostty_runtime_config_s;
 
 // apprt.ipc.Target.Key

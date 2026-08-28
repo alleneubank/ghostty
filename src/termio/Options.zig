@@ -44,3 +44,7 @@ surface_mailbox: apprt.surface.Mailbox,
 /// derives the manifest path from this ID using XDG state conventions.
 /// Provided by the apprt layer (e.g. the surface UUID on macOS).
 session_id: ?[]const u8 = null,
+
+/// Optional absolute base directory for persisted scrollback. Termio copies
+/// this during initialization and retains it across persistence reloads.
+persisted_scrollback_root: ?[]const u8 = null,

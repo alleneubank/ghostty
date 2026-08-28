@@ -85,6 +85,10 @@ persisted: ?PersistedState = null,
 /// disable and later re-enable persistence without restarting the surface.
 persisted_session_id: ?[]u8 = null,
 
+/// Selected persistence root retained independently so runtime config can
+/// disable and later re-enable persistence without changing stores.
+persisted_scrollback_root: ?[]u8 = null,
+
 /// True after the child has emitted at least one byte in this terminal
 /// session. UI-only mutations such as initial resize do not satisfy the
 /// lazy first-checkpoint content gate.
@@ -201,6 +205,7 @@ const ThreadEnterState = struct {
 const PersistedState = struct {
     session_dir: []u8,
     session_id: ?[]u8,
+    persisted_scrollback_root: ?[]u8 = null,
     session_lock: ?std.Io.File = null,
     // Serializes the complete capture → publish → reconcile transaction.
     // Acquiring this before renderer_state.mutex gives every trigger one
@@ -254,6 +259,7 @@ const PersistedState = struct {
     fn init(
         alloc: Allocator,
         runtime_config: PersistedRuntimeConfig,
+        persisted_scrollback_root: ?[]const u8,
         session_id: ?[]const u8,
         restored: ?*const persisted_scrollback.Loaded,
         restored_oldest_history_page_serial: ?u64,
@@ -282,8 +288,17 @@ const PersistedState = struct {
             return null;
         }
 
-        const session_dir = try persisted_scrollback.sessionDirPath(alloc, sid);
+        const session_dir = try persisted_scrollback.sessionDirPath(
+            alloc,
+            persisted_scrollback_root,
+            sid,
+        );
         errdefer alloc.free(session_dir);
+        const root_copy = try persisted_scrollback.dupeOptional(
+            alloc,
+            persisted_scrollback_root,
+        );
+        errdefer if (root_copy) |root| alloc.free(root);
 
         const history_size_bytes = persisted_scrollback.historyFileSize(session_dir) catch |err| size: {
             if (err != error.FileNotFound) {
@@ -303,6 +318,7 @@ const PersistedState = struct {
         const state: PersistedState = .{
             .session_dir = session_dir,
             .session_id = try alloc.dupe(u8, sid),
+            .persisted_scrollback_root = root_copy,
             .limit = limit,
             .screen_interval_ms = runtime_config.screen_interval_ms,
             .row_batch = runtime_config.row_batch,
@@ -334,10 +350,14 @@ const PersistedState = struct {
     fn deinit(self: *PersistedState, alloc: Allocator) void {
         if (self.session_lock) |file| persisted_scrollback.releaseSessionLock(file);
         if (self.session_id) |sid| {
-            persisted_scrollback.unregisterActiveSessionId(sid);
+            persisted_scrollback.unregisterActiveSessionId(
+                self.persisted_scrollback_root,
+                sid,
+            );
         }
         alloc.free(self.session_dir);
         if (self.session_id) |value| alloc.free(value);
+        if (self.persisted_scrollback_root) |root| alloc.free(root);
         self.* = undefined;
     }
 };
@@ -771,6 +791,7 @@ pub const DerivedConfig = struct {
 fn maybeLoadPersistedScrollback(
     alloc: Allocator,
     config: *const configpkg.Config,
+    persisted_scrollback_root: ?[]const u8,
     session_id: ?[]const u8,
 ) ?persisted_scrollback.Loaded {
     const limit = config.@"scrollback-snapshot-limit";
@@ -792,7 +813,11 @@ fn maybeLoadPersistedScrollback(
         return null;
     }
 
-    const path = persisted_scrollback.sessionDirPath(alloc, sid) catch |err| {
+    const path = persisted_scrollback.sessionDirPath(
+        alloc,
+        persisted_scrollback_root,
+        sid,
+    ) catch |err| {
         log.warn("persisted scrollback restore skipped reason=path-error err={}", .{err});
         return null;
     };
@@ -1488,8 +1513,13 @@ fn validatedPersistedSessionId(session_id: ?[]const u8) ?[]const u8 {
     return sid;
 }
 
-fn claimPersistedSession(alloc: Allocator, session_id: []const u8) ?std.Io.File {
+fn claimPersistedSession(
+    alloc: Allocator,
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+) ?std.Io.File {
     persisted_scrollback.registerActiveSessionIdRetrying(
+        persisted_scrollback_root,
         session_id,
         persisted_session_claim_attempts,
         persisted_session_claim_retry_ms,
@@ -1499,19 +1529,30 @@ fn claimPersistedSession(alloc: Allocator, session_id: []const u8) ?std.Io.File 
     };
     return persisted_scrollback.acquireSessionLockRetrying(
         alloc,
+        persisted_scrollback_root,
         session_id,
         persisted_session_claim_attempts,
         persisted_session_claim_retry_ms,
     ) catch |err| {
-        persisted_scrollback.unregisterActiveSessionId(session_id);
+        persisted_scrollback.unregisterActiveSessionId(
+            persisted_scrollback_root,
+            session_id,
+        );
         log.warn("persisted scrollback writer lease rejected id={s} err={}", .{ session_id, err });
         return null;
     };
 }
 
-fn releasePersistedSessionClaim(session_id: []const u8, file: std.Io.File) void {
+fn releasePersistedSessionClaim(
+    persisted_scrollback_root: ?[]const u8,
+    session_id: []const u8,
+    file: std.Io.File,
+) void {
     persisted_scrollback.releaseSessionLock(file);
-    persisted_scrollback.unregisterActiveSessionId(session_id);
+    persisted_scrollback.unregisterActiveSessionId(
+        persisted_scrollback_root,
+        session_id,
+    );
 }
 
 fn restoredContinuationForReplay(
@@ -1554,20 +1595,34 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
     else
         null;
     errdefer if (owned_session_id) |sid| alloc.free(sid);
+    const owned_persisted_scrollback_root = try persisted_scrollback.dupeOptional(
+        alloc,
+        opts.persisted_scrollback_root,
+    );
+    errdefer if (owned_persisted_scrollback_root) |root| alloc.free(root);
 
     const session_id_to_register = persistedSessionIdToRegister(
         opts.full_config,
         configured_session_id,
     );
     var session_lock = if (session_id_to_register) |sid|
-        claimPersistedSession(alloc, sid)
+        claimPersistedSession(alloc, owned_persisted_scrollback_root, sid)
     else
         null;
     errdefer if (session_lock) |file|
-        releasePersistedSessionClaim(session_id_to_register.?, file);
+        releasePersistedSessionClaim(
+            owned_persisted_scrollback_root,
+            session_id_to_register.?,
+            file,
+        );
     const registered_session_id = if (session_lock != null) session_id_to_register else null;
 
-    var loaded = maybeLoadPersistedScrollback(alloc, opts.full_config, registered_session_id);
+    var loaded = maybeLoadPersistedScrollback(
+        alloc,
+        opts.full_config,
+        owned_persisted_scrollback_root,
+        registered_session_id,
+    );
     defer if (loaded) |*v| v.deinit(alloc);
 
     // Prefer a full GHOSTSNP restore when session files decode cleanly.
@@ -1676,6 +1731,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
     var persisted = try PersistedState.init(
         alloc,
         opts.config.scrollback_persist,
+        owned_persisted_scrollback_root,
         registered_session_id,
         restored_loaded,
         if (restored_loaded != null)
@@ -1721,6 +1777,7 @@ pub fn init(self: *Termio, alloc: Allocator, opts: termio.Options) !void {
         .thread_enter_state = thread_enter_state,
         .persisted = persisted,
         .persisted_session_id = owned_session_id,
+        .persisted_scrollback_root = owned_persisted_scrollback_root,
         .session_started_at = session_started_at,
         .pending_restore_marker_timestamp = restored_marker_timestamp,
     };
@@ -1749,6 +1806,8 @@ pub fn deinit(self: *Termio) void {
     self.persisted = null;
     if (self.persisted_session_id) |sid| self.alloc.free(sid);
     self.persisted_session_id = null;
+    if (self.persisted_scrollback_root) |root| self.alloc.free(root);
+    self.persisted_scrollback_root = null;
 }
 
 pub fn threadEnter(
@@ -1924,20 +1983,33 @@ fn reconfigurePersistedScrollbackLocked(
                 log.info("persisted scrollback reload enable unavailable reason=no-session-id", .{});
                 return false;
             };
-            const session_lock = claimPersistedSession(self.alloc, session_id) orelse return false;
+            const session_lock = claimPersistedSession(
+                self.alloc,
+                self.persisted_scrollback_root,
+                session_id,
+            ) orelse return false;
             var persisted = (PersistedState.init(
                 self.alloc,
                 runtime_config,
+                self.persisted_scrollback_root,
                 session_id,
                 null,
                 null,
                 self.session_started_at,
             ) catch |err| {
-                releasePersistedSessionClaim(session_id, session_lock);
+                releasePersistedSessionClaim(
+                    self.persisted_scrollback_root,
+                    session_id,
+                    session_lock,
+                );
                 log.warn("persisted scrollback reload enable failed err={}", .{err});
                 return false;
             }) orelse {
-                releasePersistedSessionClaim(session_id, session_lock);
+                releasePersistedSessionClaim(
+                    self.persisted_scrollback_root,
+                    session_id,
+                    session_lock,
+                );
                 return false;
             };
             persisted.session_lock = session_lock;
@@ -3827,6 +3899,7 @@ test "persisted scrollback disabled mode skips persisted state init" {
         try PersistedState.init(
             testing.allocator,
             .{ .enabled = false },
+            null,
             "session-id",
             null,
             null,
@@ -3894,6 +3967,7 @@ test "persisted scrollback invalid load marks stale primary history for replacem
                 config.@"scrollback-persist-retention-days",
             ),
         },
+        null,
         "session-id",
         restored_loaded,
         null,

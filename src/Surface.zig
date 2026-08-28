@@ -542,6 +542,10 @@ pub fn init(
         /// Stable session identifier for persisted scrollback, provided
         /// directly by the apprt layer (e.g. the surface UUID on macOS).
         session_id: ?[]const u8 = null,
+
+        /// Optional absolute base directory for persisted scrollback. The
+        /// termio owner copies this during initialization.
+        persisted_scrollback_root: ?[]const u8 = null,
     },
 ) !void {
     // Apply our conditional state. If we fail to apply the conditional state
@@ -766,6 +770,7 @@ pub fn init(
             .renderer_mailbox = render_thread.mailbox,
             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
             .session_id = opts.session_id,
+            .persisted_scrollback_root = opts.persisted_scrollback_root,
         });
     }
     // Outside the block, IO has now taken ownership of our temporary state
