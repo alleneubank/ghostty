@@ -92,6 +92,6 @@ quit — not a second cell/page format.
 
 ## Boundary — requires the human
 
-- Publish: `git push --force-with-lease fork main`, any PR, merge, or release tag.
+- Publish: `git push fork main`, any PR, merge, or release tag.
 - Credentials: GitHub auth, 1Password agent, any secret.
 - Direction: changing restore product (resume TUI, drop flatten); migrating old GSSM session dirs instead of hard-break; landing persist on GTK.

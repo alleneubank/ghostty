@@ -76,23 +76,30 @@ Commit discipline:
 - **Amend, don't accrete.** Iterating on an unmerged feature rewrites
   the existing `feat` commit. Do not stack `fix:` on this fork's own
   unreviewed work.
+  Once an upstream sync merge sits above a feature commit, follow-ups use a
+  new commit unless the operator explicitly orders an optional history
+  rebuild and its `--force-with-lease` push.
 - **`fix` is a real patch to already-merged upstream code**, not a
   dogfood follow-up on an unmerged feat.
 - **Rewrite mixed fork history while it is cheap.** Reword or rebuild older
   single-author commits when that restores conventional subjects or clean
   upstream/fork boundaries. Create an annotated backup tag first, preserve
   unrelated work, and prove the final tree matches the intended source tree.
-  Publishing rewritten `main` still requires the operator's explicit
-  `--force-with-lease` order.
+  Optional history rebuilds require that tree-equality proof and the
+  operator's explicit push order.
 
-Sync loop (backup first, then rewrite `main`):
+Upstream sync uses a merge. The operator's decision on 2026-10-09T03:15Z:
+"yes, we can do --no-ff merge and now rollback that 'fork rebase only' policy."
 
-1. `git tag -a main-rebase-backup-$(date +%Y%m%d-%H%M%S)`
-2. `git fetch origin && git rebase --update-refs origin/main`
+Sync loop (on `main`):
+
+1. `git fetch origin`
+2. `git merge --no-ff origin/main`
 3. Resolve conflicts only in files this fork changed. A conflict in an
    untouched file means abort and report, not guess.
-4. Push rewritten `main` with `--force-with-lease` only when the
-   operator asks. Until that push, GitHub stays on the last published
+4. Run the build and test gates.
+5. Push `main` to `fork` when the operator asks. Pushing a merge never
+   needs a force push. Until that push, GitHub stays on the last published
    tip even if this worktree is newer.
 
 Releases for mise / Nix overlays cut from `main`: prerelease tags
