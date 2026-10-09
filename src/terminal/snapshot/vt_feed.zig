@@ -374,7 +374,7 @@ pub fn restoreHistory(
         var decoder: history.Decoder = undefined;
         decoder.init(&reader) catch return error.UnrestorableSnapshot;
         for (0..decoder.header.page_count) |_| {
-            _ = history.decodePage(&reader, alloc, screen_ptr) catch |err| switch (err) {
+            _ = history.decodePage(&reader, alloc, screen_ptr, .{}) catch |err| switch (err) {
                 error.MaxSizeExceeded, error.MaxLinesExceeded => return,
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.UnrestorableSnapshot,

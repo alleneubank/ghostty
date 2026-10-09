@@ -1370,6 +1370,7 @@ pub fn restore(
             alloc,
             loaded.history_primary,
             terminal.screens.get(.primary) orelse terminal.screens.active,
+            .{ .compress = options.compress_history },
         );
     }
     const persisted_primary = terminal.screens.get(.primary) orelse terminal.screens.active;
@@ -1428,6 +1429,7 @@ fn applyHistorySequences(
     alloc: Allocator,
     bytes: []const u8,
     screen: *Screen,
+    options: snapshot.history.DecodeOptions,
 ) !void {
     if (bytes.len == 0) return;
 
@@ -1450,7 +1452,7 @@ fn applyHistorySequences(
         var decoder: snapshot.history.Decoder = undefined;
         try decoder.init(&seq);
         for (0..decoder.header.page_count) |page_index| {
-            _ = snapshot.history.decodePage(&seq, alloc, screen) catch |err| switch (err) {
+            _ = snapshot.history.decodePage(&seq, alloc, screen, options) catch |err| switch (err) {
                 error.MaxSizeExceeded, error.MaxLinesExceeded => return,
                 else => |e| {
                     logHistoryPageDecodeFailure(bytes[starts.items[i]..], page_index, decoder.header.page_count, e);

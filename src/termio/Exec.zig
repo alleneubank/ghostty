@@ -610,11 +610,7 @@ pub const Config = struct {
 };
 
 const Subprocess = struct {
-    const c = @cImport({
-        @cInclude("errno.h");
-        @cInclude("signal.h");
-        @cInclude("unistd.h");
-    });
+    const c = @import("posix_c");
 
     const process_group_retry_limit: usize = 10;
     const process_exit_retry_limit: usize = 100;
